@@ -1832,12 +1832,6 @@ DisplayError SDMDisplayBuiltIn::SetSsrcMode(const std::string &mode) {
 }
 
 DisplayError SDMDisplayBuiltIn::SetupVRRConfig() {
-  // Enable Variable Refresh Rate state
-  DisplayError error = display_intf_->SetVRRState(true);
-  if (error != kErrorNone) {
-    return error;
-  }
-
   for (auto &[config_id, config] : variable_config_map_) {
     if (config.avr_step > 0) {
       // Publish AVR Step period as the Vsync Period for an AVR Step enabled mode.
@@ -1845,7 +1839,7 @@ DisplayError SDMDisplayBuiltIn::SetupVRRConfig() {
     }
   }
 
-  return error;
+  return kErrorNone;
 }
 
 int SDMDisplayBuiltIn::GetNotifyEptConfig() {
