@@ -95,6 +95,10 @@ class DRMConnector {
   void GetType(uint32_t *conn_type) { *conn_type = drm_connector_->connector_type; }
   void GetEncoder(uint32_t *encoder_id) { *encoder_id = drm_connector_->encoder_id; }
   void Perform(DRMOps code, drmModeAtomicReq *req, va_list args);
+  // Adds one connector property and returns whether drmModeAtomicAddProperty
+  // accepted it (<0 means the property could not be added to the request).
+  int AddProperty(DRMProperty prop_enum, uint32_t obj_id, uint64_t value,
+                  drmModeAtomicReq *req);
   int IsConnected() { return (DRM_MODE_CONNECTED == drm_connector_->connection); }
   int GetPossibleEncoders(std::set<uint32_t> *possible_encoders);
   void SetSkipConnectorReload(bool skip_reload) { skip_connector_reload_ = skip_reload; };
@@ -103,6 +107,9 @@ class DRMConnector {
   };
   bool IsLoopbackConnector() { return has_cac_loopback_; };
   void Dump();
+  bool IsPropertyAvailable(DRMProperty prop_enum) const {
+    return prop_mgr_.IsPropertyAvailable(prop_enum);
+  }
 
  private:
   void ParseProperties();
@@ -141,6 +148,12 @@ class DRMConnectorManager {
   void Free(DRMDisplayToken *token);
   void Perform(DRMOps code, uint32_t obj_id, drmModeAtomicReq *req, va_list args);
   int GetConnectorInfo(uint32_t conn_id, DRMConnectorInfo *info);
+  bool IsPropertyAvailable(uint32_t conn_id, DRMProperty prop_enum);
+  // Returns 0 only when the property was actually queued in the atomic request;
+  // -ENODEV when the connector is unknown, -EINVAL when the property is missing,
+  // otherwise the negative value drmModeAtomicAddProperty returned.
+  int AddProperty(uint32_t conn_id, DRMProperty prop_enum, uint64_t value,
+                  drmModeAtomicReq *req);
   void GetConnectorList(std::vector<uint32_t> *conn_ids);
   int GetPossibleEncoders(uint32_t connector_id, std::set<uint32_t> *possible_encoders);
   int GetPreferredModeLMCounts(std::map<uint32_t, uint8_t> *lm_counts);

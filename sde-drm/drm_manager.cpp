@@ -167,6 +167,10 @@ int DRMManager::GetConnectorInfo(uint32_t conn_id, DRMConnectorInfo *info) {
   return conn_mgr_->GetConnectorInfo(conn_id, info);
 }
 
+bool DRMManager::IsPropertyAvailable(uint32_t conn_id, DRMProperty prop_enum) {
+  return conn_mgr_->IsPropertyAvailable(conn_id, prop_enum);
+}
+
 int DRMManager::GetConnectorsInfo(DRMConnectorsInfo *infos) {
   *infos = {};
   int ret = -ENODEV;

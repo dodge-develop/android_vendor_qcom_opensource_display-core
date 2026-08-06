@@ -433,6 +433,25 @@ int DRMConnectorManager::GetConnectorInfo(uint32_t conn_id, DRMConnectorInfo *in
   return ret;
 }
 
+bool DRMConnectorManager::IsPropertyAvailable(uint32_t conn_id, DRMProperty prop_enum) {
+  lock_guard<mutex> lock(lock_);
+  auto iter = connector_pool_.find(conn_id);
+  return iter != connector_pool_.end() && iter->second->IsPropertyAvailable(prop_enum);
+}
+
+int DRMConnectorManager::AddProperty(uint32_t conn_id, DRMProperty prop_enum, uint64_t value,
+                                     drmModeAtomicReq *req) {
+  lock_guard<mutex> lock(lock_);
+  if (!req) {
+    return -EINVAL;
+  }
+  auto iter = connector_pool_.find(conn_id);
+  if (iter == connector_pool_.end()) {
+    return -ENODEV;
+  }
+  return iter->second->AddProperty(prop_enum, conn_id, value, req);
+}
+
 void DRMConnectorManager::GetConnectorList(std::vector<uint32_t> *conn_ids) {
   lock_guard<mutex> lock(lock_);
   if (!conn_ids) {
@@ -1140,6 +1159,14 @@ void DRMConnector::InitAndParse(drmModeConnector *conn) {
   pp_mgr_->Init(prop_mgr_, DRM_MODE_OBJECT_CONNECTOR);
 }
 
+int DRMConnector::AddProperty(DRMProperty prop_enum, uint32_t obj_id, uint64_t value,
+                              drmModeAtomicReq *req) {
+  if (!prop_mgr_.IsPropertyAvailable(prop_enum)) {
+    return -EINVAL;
+  }
+  return drmModeAtomicAddProperty(req, obj_id, prop_mgr_.GetPropertyId(prop_enum), value);
+}
+
 void DRMConnector::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
   uint32_t obj_id = drm_connector_->connector_id;
 
@@ -1259,6 +1286,16 @@ void DRMConnector::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
       drmModeAtomicAddProperty(req, obj_id, prop_mgr_.GetPropertyId(DRMProperty::QSYNC_MODE),
                                qsync_mode);
       DRM_LOGD("Connector %d: Setting Qsync mode %d", obj_id, qsync_mode);
+    } break;
+
+    case DRMOps::CONNECTOR_SET_QSYNC_MIN_FPS: {
+      if (!prop_mgr_.IsPropertyAvailable(DRMProperty::QSYNC_MIN_FPS)) {
+        return;
+      }
+      uint32_t qsync_min_fps = va_arg(args, uint32_t);
+      drmModeAtomicAddProperty(req, obj_id, prop_mgr_.GetPropertyId(DRMProperty::QSYNC_MIN_FPS),
+                               qsync_min_fps);
+      DRM_LOGD("Connector %d: Setting Qsync minimum fps 0x%x", obj_id, qsync_min_fps);
     } break;
 
     case DRMOps::CONNECTOR_SET_AVR_STEP_STATE: {

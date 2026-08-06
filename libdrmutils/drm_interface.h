@@ -562,6 +562,12 @@ enum struct DRMOps {
    */
   CONNECTOR_SET_QSYNC_MODE,
   /*
+   * Op: Sets qsync minimum fps payload on connector
+   * Arg: uint32_t - Connector ID
+   *      uint32_t - qsync minimum fps payload
+   */
+  CONNECTOR_SET_QSYNC_MIN_FPS,
+  /*
    * Op: Sets topology control on this connector
    * Arg: uint32_t - Connector ID
    *      uint32_t - Topology control bit-mask
@@ -1415,6 +1421,7 @@ enum struct DRMAvrStepState {
  *
  * Helper class to create and populate atomic properties of DRM components
  * when rendered in DRM atomic mode */
+enum struct DRMProperty;
 class DRMAtomicReqInterface {
  public:
   virtual ~DRMAtomicReqInterface() {}
@@ -1443,6 +1450,15 @@ class DRMAtomicReqInterface {
    * [return]: Error code if the API fails, 0 on success.
    */
   virtual int Validate() = 0;
+
+  /*
+   * Adds a connector property to the request built for this display.
+   * The property stays queued until the next Validate()/Commit().
+   * [input]: prop_enum: connector property to set
+   * [input]: value: property value
+   * [return]: 0 only when the property was accepted into the request, negative errno otherwise.
+   */
+  virtual int AddConnectorProperty(DRMProperty prop_enum, uint64_t value) = 0;
 };
 
 class DRMManagerInterface;
@@ -1485,6 +1501,8 @@ class DRMManagerInterface {
    * [return]: 0 on success, a negative error value otherwise.
    */
   virtual int GetConnectorInfo(uint32_t conn_id, DRMConnectorInfo *info) = 0;
+
+  virtual bool IsPropertyAvailable(uint32_t conn_id, DRMProperty prop_enum) = 0;
 
   /*
    * Provides information on all connectors.

@@ -47,6 +47,10 @@ class DRMAtomicReq : public DRMAtomicReqInterface {
   virtual int Perform(DRMOps op_code, uint32_t obj_id, ...);
   virtual int Commit(bool synchronous, bool retain_planes);
   virtual int Validate();
+  // Adds a connector property to this request and returns 0 only when the
+  // property was accepted by the request. The property stays queued until the
+  // next Validate()/Commit(), which resets the request cursor.
+  int AddConnectorProperty(DRMProperty prop_enum, uint64_t value);
   int Init(const DRMDisplayToken &tok);
 
  private:

@@ -71,6 +71,7 @@
  */
 
 #include <drm_logger.h>
+#include <errno.h>
 
 #include "drm_atomic_req.h"
 #include "drm_connector.h"
@@ -186,6 +187,7 @@ int DRMAtomicReq::Perform(DRMOps opcode, uint32_t obj_id, ...) {
     case DRMOps::CONNECTOR_SET_POST_PROC:
     case DRMOps::CONNECTOR_SET_HDR_METADATA:
     case DRMOps::CONNECTOR_SET_QSYNC_MODE:
+    case DRMOps::CONNECTOR_SET_QSYNC_MIN_FPS:
     case DRMOps::CONNECTOR_SET_TOPOLOGY_CONTROL:
     case DRMOps::CONNECTOR_SET_FRAME_TRIGGER:
     case DRMOps::CONNECTOR_SET_COLORSPACE:
@@ -237,6 +239,14 @@ int DRMAtomicReq::Perform(DRMOps opcode, uint32_t obj_id, ...) {
   }
   va_end(args);
   return 0;
+}
+
+int DRMAtomicReq::AddConnectorProperty(DRMProperty prop_enum, uint64_t value) {
+  if (!drm_atomic_req_ || !drm_mgr_ || !drm_mgr_->GetConnectorMgr()) {
+    return -EINVAL;
+  }
+  return drm_mgr_->GetConnectorMgr()->AddProperty(token_.conn_id, prop_enum, value,
+                                                   drm_atomic_req_);
 }
 
 int DRMAtomicReq::Validate() {
