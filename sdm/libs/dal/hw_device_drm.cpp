@@ -1319,6 +1319,7 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
     current_mode.mode.vdisplay == to_set.mode.vdisplay) {
     seamless_mode_switch_ = true;
   }
+  OnDisplaySwitchMode();
 }
 
 DisplayError HWDeviceDRM::SetDisplayAttributes(uint32_t index) {

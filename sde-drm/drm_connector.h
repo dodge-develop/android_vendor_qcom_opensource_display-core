@@ -103,6 +103,9 @@ class DRMConnector {
   };
   bool IsLoopbackConnector() { return has_cac_loopback_; };
   void Dump();
+  bool IsPropertyAvailable(DRMProperty prop_enum) const {
+    return prop_mgr_.IsPropertyAvailable(prop_enum);
+  }
 
  private:
   void ParseProperties();
@@ -141,6 +144,7 @@ class DRMConnectorManager {
   void Free(DRMDisplayToken *token);
   void Perform(DRMOps code, uint32_t obj_id, drmModeAtomicReq *req, va_list args);
   int GetConnectorInfo(uint32_t conn_id, DRMConnectorInfo *info);
+  bool IsPropertyAvailable(uint32_t conn_id, DRMProperty prop_enum);
   void GetConnectorList(std::vector<uint32_t> *conn_ids);
   int GetPossibleEncoders(uint32_t connector_id, std::set<uint32_t> *possible_encoders);
   int GetPreferredModeLMCounts(std::map<uint32_t, uint8_t> *lm_counts);

@@ -132,6 +132,12 @@ class HWPeripheralDRM : public HWDeviceDRM, public PanelFeaturePropertyIntf {
   void SetVMReqState();
   void ResetPropertyCache();
   void InitAIScaler();
+  void SetQsyncMinFps(const HWLayersInfo &hw_layers_info);
+  void OnDisplaySwitchMode() override {
+    qsync_min_fps_valid_ = false;
+    qsync_min_fps_bucket_ = 0;
+    qsync_min_fps_raise_count_ = 0;
+  }
   bool IsCACEnabled(const HWLayersInfo *hw_layers_info);
   DisplayError UpdateLoopBackConnector();
   DisplayError ConfigureLoopbackCAC(const bool cac_enabled);
@@ -163,6 +169,11 @@ class HWPeripheralDRM : public HWDeviceDRM, public PanelFeaturePropertyIntf {
   SelfRefreshState self_refresh_state_ = kSelfRefreshNone;
   bool ltm_hist_en_ = false;
   bool aba_hist_en_ = false;
+  bool qsync_min_fps_available_ = false;
+  bool qsync_min_fps_valid_ = false;
+  uint32_t qsync_min_fps_payload_ = 0;
+  uint32_t qsync_min_fps_bucket_ = 0;
+  uint32_t qsync_min_fps_raise_count_ = 0;
   std::map<PanelFeaturePropertyID, sde_drm::DRMPanelFeatureID> panel_feature_property_map_ {};
 };
 

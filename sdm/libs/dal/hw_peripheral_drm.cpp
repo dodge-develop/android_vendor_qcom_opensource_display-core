@@ -45,6 +45,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 
 #include "hw_peripheral_drm.h"
+#include "../../../sde-drm/drm_property.h"
 
 #define __CLASS__ "HWPeripheralDRM"
 
@@ -74,6 +75,9 @@ DisplayError HWPeripheralDRM::Init() {
     DLOGE("Init failed for %s", device_name_);
     return ret;
   }
+
+  qsync_min_fps_available_ = drm_mgr_intf_->IsPropertyAvailable(
+      token_.conn_id, sde_drm::DRMProperty::QSYNC_MIN_FPS);
 
   UpdateLoopBackConnector();
   InitDestScaler();
@@ -353,6 +357,69 @@ DisplayError HWPeripheralDRM::ConfigureLoopbackCAC(bool cac_enabled) {
   return kErrorNone;
 }
 
+void HWPeripheralDRM::SetQsyncMinFps(const HWLayersInfo &hw_layers_info) {
+  if (!qsync_min_fps_available_ || current_mode_index_ >= connector_info_.modes.size() ||
+      hw_layers_info.hw_layers.empty() || !hw_layers_info.common_info ||
+      !hw_layers_info.common_info->frame_interval || IsSeamlessTransition() || update_mode_ ||
+      pending_poms_switch_ || idle_pc_state_ != sde_drm::DRMIdlePCState::NONE) {
+    return;
+  }
+
+  const uint32_t nominal_fps = connector_info_.modes[current_mode_index_].mode.vrefresh;
+  const uint32_t *buckets = nullptr;
+  size_t bucket_count = 0;
+  static constexpr uint32_t kBuckets120[] = {120, 60, 30, 20, 10, 5, 1};
+  static constexpr uint32_t kBuckets90[] = {90, 45, 30, 15, 10, 5, 1};
+  static constexpr uint32_t kBuckets60[] = {60, 30, 20, 10, 5, 1};
+
+  switch (nominal_fps) {
+    case 120:
+      buckets = kBuckets120;
+      bucket_count = sizeof(kBuckets120) / sizeof(kBuckets120[0]);
+      break;
+    case 90:
+      buckets = kBuckets90;
+      bucket_count = sizeof(kBuckets90) / sizeof(kBuckets90[0]);
+      break;
+    case 60:
+      buckets = kBuckets60;
+      bucket_count = sizeof(kBuckets60) / sizeof(kBuckets60[0]);
+      break;
+    default:
+      return;
+  }
+
+  const uint64_t frame_interval = hw_layers_info.common_info->frame_interval;
+  const uint32_t requested_fps = static_cast<uint32_t>((1000000000ULL + frame_interval - 1) /
+                                                        frame_interval);
+  uint32_t bucket = buckets[0];
+  for (size_t i = bucket_count; i > 0; i--) {
+    if (buckets[i - 1] >= requested_fps) {
+      bucket = buckets[i - 1];
+      break;
+    }
+  }
+
+  static constexpr uint32_t kRaiseConfirmMs = 200;
+  const uint32_t raise_confirm_frames =
+      (nominal_fps * kRaiseConfirmMs + 999) / 1000;
+  if (qsync_min_fps_valid_ && qsync_min_fps_bucket_ < nominal_fps && bucket == nominal_fps) {
+    if (++qsync_min_fps_raise_count_ < raise_confirm_frames) {
+      return;
+    }
+  } else {
+    qsync_min_fps_raise_count_ = 0;
+  }
+
+  const uint32_t payload = 0x00800000 | 0x00000080 | bucket;
+  if (!qsync_min_fps_valid_ || qsync_min_fps_payload_ != payload) {
+    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_QSYNC_MIN_FPS, token_.conn_id, payload);
+    qsync_min_fps_payload_ = payload;
+    qsync_min_fps_bucket_ = bucket;
+    qsync_min_fps_valid_ = true;
+  }
+}
+
 DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
   SetDestScalarData(*hw_layers_info);
 
@@ -366,6 +433,7 @@ DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
   }
 
   SetIdlePCState();
+  SetQsyncMinFps(*hw_layers_info);
   SetSelfRefreshState();
   SetVMReqState();
 

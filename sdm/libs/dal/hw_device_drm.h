@@ -331,6 +331,7 @@ class HWDeviceDRM : public HWInterface {
 
  protected:
   void SetDisplaySwitchMode(uint32_t index);
+  virtual void OnDisplaySwitchMode() {}
   DisplayError UpdateLoopBackConnector();
   bool IsSeamlessTransition() {
     return (hw_panel_info_.dynamic_fps && (vrefresh_ || seamless_mode_switch_)) ||

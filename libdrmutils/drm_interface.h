@@ -562,6 +562,12 @@ enum struct DRMOps {
    */
   CONNECTOR_SET_QSYNC_MODE,
   /*
+   * Op: Sets qsync minimum fps payload on connector
+   * Arg: uint32_t - Connector ID
+   *      uint32_t - qsync minimum fps payload
+   */
+  CONNECTOR_SET_QSYNC_MIN_FPS,
+  /*
    * Op: Sets topology control on this connector
    * Arg: uint32_t - Connector ID
    *      uint32_t - Topology control bit-mask
@@ -1437,6 +1443,7 @@ class DRMAtomicReqInterface {
   virtual int Validate() = 0;
 };
 
+enum struct DRMProperty;
 class DRMManagerInterface;
 
 /* Populates a singleton instance of DRMManager */
@@ -1477,6 +1484,8 @@ class DRMManagerInterface {
    * [return]: 0 on success, a negative error value otherwise.
    */
   virtual int GetConnectorInfo(uint32_t conn_id, DRMConnectorInfo *info) = 0;
+
+  virtual bool IsPropertyAvailable(uint32_t conn_id, DRMProperty prop_enum) = 0;
 
   /*
    * Provides information on all connectors.
