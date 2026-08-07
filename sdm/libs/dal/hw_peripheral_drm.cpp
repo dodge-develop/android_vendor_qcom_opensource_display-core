@@ -43,6 +43,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string>
 #include <cstring>
 #include <algorithm>
+#include <time.h>
 
 #include "hw_peripheral_drm.h"
 #include "../../../sde-drm/drm_property.h"
@@ -59,6 +60,16 @@ using sde_drm::DRMPanelFeatureInfo;
 using sde_drm::DRMSecureMode;
 
 namespace sdm {
+
+namespace {
+
+uint64_t GetMonotonicTimeMs() {
+  struct timespec time = {};
+  clock_gettime(CLOCK_MONOTONIC, &time);
+  return (UINT64(time.tv_sec) * 1000) + (UINT64(time.tv_nsec) / 1000000);
+}
+
+}  // namespace
 
 HWPeripheralDRM::HWPeripheralDRM(int32_t display_id, BufferAllocator *buffer_allocator,
                                  HWInfoInterface *hw_info_intf)
@@ -400,15 +411,40 @@ void HWPeripheralDRM::SetQsyncMinFps(const HWLayersInfo &hw_layers_info) {
     }
   }
 
-  static constexpr uint32_t kRaiseConfirmMs = 200;
-  const uint32_t raise_confirm_frames =
-      (nominal_fps * kRaiseConfirmMs + 999) / 1000;
-  if (qsync_min_fps_valid_ && qsync_min_fps_bucket_ < nominal_fps && bucket == nominal_fps) {
-    if (++qsync_min_fps_raise_count_ < raise_confirm_frames) {
+  static constexpr uint64_t kIdleConfirmMs = 80;
+  static constexpr uint64_t kTouchConfirmMs = 200;
+  static constexpr uint64_t kLowBucketMinHoldMs = 200;
+  const uint64_t now_ms = GetMonotonicTimeMs();
+
+  if (!qsync_min_fps_valid_) {
+    qsync_min_fps_candidate_bucket_ = bucket;
+    qsync_min_fps_candidate_ts_ms_ = now_ms;
+  } else if (bucket < nominal_fps) {
+    qsync_min_fps_last_high_ts_ms_ = 0;
+    if (qsync_min_fps_candidate_bucket_ != bucket) {
+      qsync_min_fps_candidate_bucket_ = bucket;
+      qsync_min_fps_candidate_ts_ms_ = now_ms;
+    }
+    if (bucket > qsync_min_fps_bucket_ &&
+        (now_ms - qsync_min_fps_bucket_ts_ms_) < kLowBucketMinHoldMs) {
+      return;
+    }
+    if ((now_ms - qsync_min_fps_candidate_ts_ms_) < kIdleConfirmMs) {
+      return;
+    }
+  } else if (qsync_min_fps_bucket_ < nominal_fps) {
+    qsync_min_fps_candidate_bucket_ = bucket;
+    qsync_min_fps_candidate_ts_ms_ = now_ms;
+    if (!qsync_min_fps_last_high_ts_ms_) {
+      qsync_min_fps_last_high_ts_ms_ = now_ms;
+    }
+    if ((now_ms - qsync_min_fps_last_high_ts_ms_) < kTouchConfirmMs) {
       return;
     }
   } else {
-    qsync_min_fps_raise_count_ = 0;
+    qsync_min_fps_candidate_bucket_ = bucket;
+    qsync_min_fps_candidate_ts_ms_ = now_ms;
+    qsync_min_fps_last_high_ts_ms_ = 0;
   }
 
   const uint32_t payload = 0x00800000 | 0x00000080 | bucket;
@@ -416,6 +452,10 @@ void HWPeripheralDRM::SetQsyncMinFps(const HWLayersInfo &hw_layers_info) {
     drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_QSYNC_MIN_FPS, token_.conn_id, payload);
     qsync_min_fps_payload_ = payload;
     qsync_min_fps_bucket_ = bucket;
+    qsync_min_fps_candidate_bucket_ = bucket;
+    qsync_min_fps_candidate_ts_ms_ = now_ms;
+    qsync_min_fps_bucket_ts_ms_ = now_ms;
+    qsync_min_fps_last_high_ts_ms_ = 0;
     qsync_min_fps_valid_ = true;
   }
 }
