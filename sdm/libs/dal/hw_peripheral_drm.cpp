@@ -43,8 +43,10 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string>
 #include <cstring>
 #include <algorithm>
+#include <time.h>
 
 #include "hw_peripheral_drm.h"
+#include "../../../sde-drm/drm_property.h"
 
 #define __CLASS__ "HWPeripheralDRM"
 
@@ -58,6 +60,16 @@ using sde_drm::DRMPanelFeatureInfo;
 using sde_drm::DRMSecureMode;
 
 namespace sdm {
+
+namespace {
+
+uint64_t GetMonotonicTimeMs() {
+  struct timespec time = {};
+  clock_gettime(CLOCK_MONOTONIC, &time);
+  return (UINT64(time.tv_sec) * 1000) + (UINT64(time.tv_nsec) / 1000000);
+}
+
+}  // namespace
 
 HWPeripheralDRM::HWPeripheralDRM(int32_t display_id, BufferAllocator *buffer_allocator,
                                  HWInfoInterface *hw_info_intf)
@@ -74,6 +86,9 @@ DisplayError HWPeripheralDRM::Init() {
     DLOGE("Init failed for %s", device_name_);
     return ret;
   }
+
+  qsync_min_fps_available_ = drm_mgr_intf_->IsPropertyAvailable(
+      token_.conn_id, sde_drm::DRMProperty::QSYNC_MIN_FPS);
 
   UpdateLoopBackConnector();
   InitDestScaler();
@@ -353,6 +368,362 @@ DisplayError HWPeripheralDRM::ConfigureLoopbackCAC(bool cac_enabled) {
   return kErrorNone;
 }
 
+// ---------------------------------------------------------------------------
+// ADFR / SA bridge.
+//
+// The panel's SA min-fps request is a hint about the deepest refresh the
+// DDIC is allowed to self-refresh to once frames stop arriving. It is not a
+// render-rate decision: SurfaceFlinger still picks every frame's rate. This
+// bridge therefore applies three rules:
+//   * any condition that needs a higher floor raises it on that very commit,
+//     never behind a confirm or hold timer;
+//   * a deeper floor is only ever requested after it has been justified by
+//     the current snapshot (brightness or idle) -- a long commit gap is a
+//     recovery trigger, not evidence that deep idle is allowed;
+//   * nothing is considered submitted until the atomic commit that carried it
+//     actually succeeded with the same epoch.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Oplus ADFR SA payload, decoded by oplus_adfr_property_update() in the
+// kernel: SA magic | auto mode magic | OPLUS_ADFR_AUTO_ON/OFF | min fps magic |
+// min fps. Keep in sync with oplus/SM8750/oplus_adfr.c.
+constexpr uint32_t kAdfrSaMagic = 0x00800000u;
+constexpr uint32_t kAdfrAutoModeMagic = 0x00400000u;
+constexpr uint32_t kAdfrAutoModeShift = 16;
+constexpr uint32_t kAdfrAutoModeMask = 0x3Fu;
+constexpr uint32_t kAdfrSaMinFpsMagic = 0x00000080u;
+constexpr uint32_t kAdfrSaMinFpsMask = 0x7Fu;
+constexpr uint32_t kAdfrAutoOff = 0u;  // OPLUS_ADFR_AUTO_OFF
+constexpr uint32_t kAdfrAutoOn = 1u;   // OPLUS_ADFR_AUTO_ON
+
+uint32_t MakeAdfrPayload(uint32_t auto_mode, uint32_t min_fps) {
+  return kAdfrSaMagic | kAdfrAutoModeMagic |
+         ((auto_mode & kAdfrAutoModeMask) << kAdfrAutoModeShift) | kAdfrSaMinFpsMagic |
+         (min_fps & kAdfrSaMinFpsMask);
+}
+
+// The AA569 standard timings' adfr-min-fps-mapping-table, in Hz, highest
+// first. The last entry is the deepest refresh the timing supports. The
+// OPLUS/oa timing (h_skew 2) has no table the kernel acts on; its
+// avr_step_fps is 0 and it must not receive SA payloads.
+constexpr uint32_t kBuckets120[] = {120, 60, 30, 20, 10, 5, 1};
+constexpr uint32_t kBuckets90[] = {90, 45, 30, 15, 10, 5, 1};
+constexpr uint32_t kBuckets60[] = {60, 30, 20, 10, 5, 1};
+
+// Thresholds (ms unless noted).
+constexpr uint32_t kDeepenConfirmMs = 80;
+constexpr uint32_t kDeepFloorFps = 10;
+constexpr uint32_t kRecoveryGapMs = 500;
+constexpr int kResendBudget = 2;
+constexpr uint32_t kMaxFailRetry = 3;
+constexpr uint64_t kFailLogMinIntervalMs = 1000;
+
+bool GetBuckets(uint32_t nominal_fps, const uint32_t **buckets, size_t *count) {
+  switch (nominal_fps) {
+    case 120:
+      *buckets = kBuckets120;
+      *count = sizeof(kBuckets120) / sizeof(kBuckets120[0]);
+      return true;
+    case 90:
+      *buckets = kBuckets90;
+      *count = sizeof(kBuckets90) / sizeof(kBuckets90[0]);
+      return true;
+    case 60:
+      *buckets = kBuckets60;
+      *count = sizeof(kBuckets60) / sizeof(kBuckets60[0]);
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Snaps a requested floor to the timing's legal bucket: the smallest bucket
+// that is >= the request (never above the nominal rate, never below the
+// timing's deepest bucket). The kernel clamps out-of-table values up to the
+// highest entry, so the bridge must only ever send table values.
+bool SnapToBucket(uint32_t nominal_fps, uint32_t requested, uint32_t *bucket) {
+  const uint32_t *buckets = nullptr;
+  size_t count = 0;
+  if (!bucket || !GetBuckets(nominal_fps, &buckets, &count)) {
+    return false;
+  }
+  uint32_t chosen = buckets[0];
+  for (size_t i = count; i > 0; i--) {
+    if (buckets[i - 1] >= requested) {
+      chosen = buckets[i - 1];
+      break;
+    }
+  }
+  *bucket = chosen;
+  return true;
+}
+
+}  // namespace
+
+bool HWPeripheralDRM::ResolveQsyncTiming(uint32_t *nominal_fps,
+                                         uint32_t *min_supported_fps) const {
+  if (!nominal_fps || !min_supported_fps ||
+      current_mode_index_ >= connector_info_.modes.size()) {
+    return false;
+  }
+  const sde_drm::DRMModeInfo &mode = connector_info_.modes[current_mode_index_];
+  const uint32_t nominal = mode.mode.vrefresh;
+  // Only the verified standard timings are eligible: AA569 has two 120 Hz
+  // entries, only the one carrying an AVR step is the SA timing. Modes
+  // without an AVR step (including the OPLUS/oa timing) are skipped.
+  if (mode.avr_step_fps == 0) {
+    return false;
+  }
+  const uint32_t *buckets = nullptr;
+  size_t count = 0;
+  if (!GetBuckets(nominal, &buckets, &count)) {
+    return false;
+  }
+  *nominal_fps = nominal;
+  *min_supported_fps = buckets[count - 1];
+  return true;
+}
+
+HWPeripheralDRM::QsyncDecision HWPeripheralDRM::DecideQsyncMinFps(
+    const HWLayersInfo &hw_layers_info, uint64_t now_ms, uint64_t epoch) {
+  QsyncDecision decision;
+  decision.epoch = epoch;
+  decision.reason = "skip:ineligible";
+
+  uint32_t nominal_fps = 0;
+  uint32_t min_supported_fps = 0;
+  if (!qsync_min_fps_available_ || !ResolveQsyncTiming(&nominal_fps, &min_supported_fps)) {
+    return decision;
+  }
+  if (!hw_panel_info_.is_primary_panel ||
+      !(connector_info_.modes[current_mode_index_].cur_panel_mode &
+        DRM_MODE_FLAG_CMD_MODE_PANEL)) {
+    decision.reason = "skip:not_target";
+    return decision;
+  }
+  // "Cannot write this frame" is kept separate from "this frame has no
+  // predicted interval": the latter must never block a mandatory raise.
+  const bool power_ok = (last_power_mode_ == sde_drm::DRMPowerMode::ON || first_cycle_);
+  if (!power_ok || IsSeamlessTransition() || update_mode_ || pending_poms_switch_ ||
+      idle_pc_state_ != sde_drm::DRMIdlePCState::NONE || default_mode_ ||
+      !hw_layers_info.common_info || hw_layers_info.hw_layers.empty()) {
+    decision.reason = "skip:not_settled";
+    return decision;
+  }
+
+  const uint64_t frame_interval = hw_layers_info.common_info->frame_interval;
+  const uint32_t requested_fps =
+      frame_interval > 0
+          ? static_cast<uint32_t>((1000000000ULL + frame_interval / 2) / frame_interval)
+          : 0;
+
+  // Recovery protection: a gap above the original 500 ms threshold is a
+  // recovery trigger, never evidence for a deep floor. The first frame after
+  // the gap keeps the nominal rate even if its interval still carries the
+  // old low value; protection clears once a real high-rate interval has been
+  // observed.
+  const uint64_t gap_ms = last_successful_commit_ts_ms_ != 0
+                              ? now_ms - last_successful_commit_ts_ms_
+                              : 0;
+  if (qsync_min_fps_armed_ && gap_ms > kRecoveryGapMs) {
+    qsync_min_fps_protected_ = true;
+  }
+  if (qsync_min_fps_protected_) {
+    if (requested_fps > kDeepFloorFps) {
+      qsync_min_fps_protected_ = false;
+    } else {
+      decision.action = QsyncDecision::Action::kSet;
+      decision.bucket = nominal_fps;
+      decision.auto_on = kAdfrAutoOn;
+      decision.reason = "set:recovery";
+      return decision;
+    }
+  }
+
+  // No predicted interval: conservative nominal, do not treat a cached value
+  // as a low-frame cadence.
+  if (frame_interval == 0) {
+    if (qsync_min_fps_armed_ && qsync_min_fps_payload_ == MakeAdfrPayload(kAdfrAutoOn, nominal_fps)) {
+      decision.action = QsyncDecision::Action::kKeep;
+      decision.bucket = nominal_fps;
+      decision.auto_on = kAdfrAutoOn;
+      decision.reason = "keep:no_interval";
+      return decision;
+    }
+    decision.action = QsyncDecision::Action::kSet;
+    decision.bucket = nominal_fps;
+    decision.auto_on = kAdfrAutoOn;
+    decision.reason = "set:no_interval";
+    return decision;
+  }
+
+  if (requested_fps >= nominal_fps) {
+    if (qsync_min_fps_bucket_ == nominal_fps && qsync_min_fps_armed_) {
+      decision.action = QsyncDecision::Action::kKeep;
+      decision.bucket = nominal_fps;
+      decision.auto_on = kAdfrAutoOn;
+      decision.reason = "keep:nominal";
+      return decision;
+    }
+    decision.action = QsyncDecision::Action::kSet;
+    decision.bucket = nominal_fps;
+    decision.auto_on = kAdfrAutoOn;
+    decision.reason = "set:nominal";
+    return decision;
+  }
+
+  uint32_t bucket = 0;
+  if (!SnapToBucket(nominal_fps, requested_fps, &bucket)) {
+    decision.reason = "skip:snap_failed";
+    return decision;
+  }
+  // Raising the floor is immediate; only lowering it is de-bounced.
+  if (!qsync_min_fps_armed_ || bucket > qsync_min_fps_bucket_) {
+    decision.action = QsyncDecision::Action::kSet;
+    decision.bucket = bucket;
+    decision.auto_on = kAdfrAutoOn;
+    decision.reason = "set:raise";
+    return decision;
+  }
+  if (bucket == qsync_min_fps_bucket_) {
+    decision.action = QsyncDecision::Action::kKeep;
+    decision.bucket = bucket;
+    decision.auto_on = kAdfrAutoOn;
+    decision.reason = "keep:same";
+    return decision;
+  }
+  // Deepening: require the requested bucket to persist for a short window
+  // before it is written.
+  if (qsync_min_fps_candidate_bucket_ != bucket) {
+    qsync_min_fps_candidate_bucket_ = bucket;
+    qsync_min_fps_candidate_ts_ms_ = now_ms;
+    decision.reason = "skip:candidate";
+    return decision;
+  }
+  if (now_ms - qsync_min_fps_candidate_ts_ms_ < kDeepenConfirmMs) {
+    decision.reason = "skip:confirm";
+    return decision;
+  }
+  decision.action = QsyncDecision::Action::kSet;
+  decision.bucket = bucket;
+  decision.auto_on = kAdfrAutoOn;
+  decision.reason = "set:deepen";
+  return decision;
+}
+
+void HWPeripheralDRM::InvalidateAdfr(const char *reason) {
+  qsync_min_fps_epoch_++;
+  qsync_min_fps_armed_ = false;
+  qsync_min_fps_bucket_ = 0;
+  qsync_min_fps_candidate_bucket_ = 0;
+  qsync_min_fps_candidate_ts_ms_ = 0;
+  qsync_min_fps_bucket_ts_ms_ = 0;
+  last_successful_commit_ts_ms_ = 0;
+  qsync_min_fps_queued_this_frame_ = false;
+  qsync_min_fps_pending_epoch_ = 0;
+  qsync_min_fps_pending_payload_ = 0;
+  qsync_min_fps_pending_bucket_ = 0;
+  qsync_min_fps_payload_ = 0;
+  qsync_min_fps_resend_pending_ = kResendBudget;
+  qsync_min_fps_protected_ = false;
+  qsync_min_fps_fail_count_ = 0;
+  DLOGI("ADFR invalidated display %d reason %s epoch %" PRIu64, display_id_,
+        reason ? reason : "unknown", qsync_min_fps_epoch_);
+}
+
+void HWPeripheralDRM::SetQsyncMinFps(const HWLayersInfo &hw_layers_info) {
+  qsync_min_fps_queued_this_frame_ = false;
+  if (default_mode_) {
+    return;
+  }
+  const uint64_t now_ms = GetMonotonicTimeMs();
+  const uint64_t epoch = qsync_min_fps_epoch_;
+  const QsyncDecision decision = DecideQsyncMinFps(hw_layers_info, now_ms, epoch);
+  if (decision.action == QsyncDecision::Action::kSkip) {
+    if (decision.reason) {
+      DLOGV_IF(kTagDriverConfig, "ADFR skip display %d reason %s epoch %" PRIu64,
+               display_id_, decision.reason, epoch);
+    }
+    return;
+  }
+  if (decision.action == QsyncDecision::Action::kKeep) {
+    return;
+  }
+  const uint32_t payload = MakeAdfrPayload(decision.auto_on, decision.bucket);
+  if (qsync_min_fps_armed_ && qsync_min_fps_payload_ == payload &&
+      qsync_min_fps_resend_pending_ == 0) {
+    return;
+  }
+  const int ret = drm_atomic_intf_->AddConnectorProperty(sde_drm::DRMProperty::QSYNC_MIN_FPS,
+                                                          payload);
+  if (ret < 0) {
+    qsync_min_fps_fail_count_++;
+    if (qsync_min_fps_last_fail_log_ts_ms_ == 0 ||
+        (now_ms - qsync_min_fps_last_fail_log_ts_ms_) >= kFailLogMinIntervalMs) {
+      qsync_min_fps_last_fail_log_ts_ms_ = now_ms;
+      DLOGW("ADFR add property failed display %d ret %d epoch %" PRIu64, display_id_, ret,
+            epoch);
+    }
+    return;
+  }
+  qsync_min_fps_queued_this_frame_ = true;
+  qsync_min_fps_pending_epoch_ = epoch;
+  qsync_min_fps_pending_payload_ = payload;
+  qsync_min_fps_pending_bucket_ = decision.bucket;
+}
+
+void HWPeripheralDRM::OnQsyncCommitResult(bool committed_ok, bool queued_this_commit,
+                                          uint64_t pending_epoch) {
+  const uint32_t payload = qsync_min_fps_pending_payload_;
+  const uint32_t bucket = qsync_min_fps_pending_bucket_;
+  const uint64_t epoch = qsync_min_fps_pending_epoch_;
+  qsync_min_fps_queued_this_frame_ = false;
+  qsync_min_fps_pending_epoch_ = 0;
+  qsync_min_fps_pending_payload_ = 0;
+  qsync_min_fps_pending_bucket_ = 0;
+  const uint64_t now_ms = GetMonotonicTimeMs();
+  if (!committed_ok) {
+    // Frame commit itself failed: nothing about it can be trusted. Keep the
+    // pending request so the next eligible commit re-sends it; log the
+    // whole-frame failure separately from the ADFR property failure.
+    qsync_min_fps_fail_count_++;
+    if (qsync_min_fps_last_fail_log_ts_ms_ == 0 ||
+        (now_ms - qsync_min_fps_last_fail_log_ts_ms_) >= kFailLogMinIntervalMs) {
+      qsync_min_fps_last_fail_log_ts_ms_ = now_ms;
+      DLOGW("ADFR commit failed display %d queued %d epoch %" PRIu64, display_id_,
+            queued_this_commit, pending_epoch);
+    }
+    if (qsync_min_fps_fail_count_ >= kMaxFailRetry) {
+      qsync_min_fps_protected_ = true;
+    }
+    return;
+  }
+  if (!queued_this_commit) {
+    // A healthy frame with no new request still confirms the current floor.
+    last_successful_commit_ts_ms_ = now_ms;
+    return;
+  }
+  if (pending_epoch != qsync_min_fps_epoch_) {
+    // The mode/epoch changed while the commit was in flight; the old request
+    // must not overwrite the new epoch's state.
+    qsync_min_fps_resend_pending_ = kResendBudget;
+    return;
+  }
+  qsync_min_fps_armed_ = true;
+  qsync_min_fps_payload_ = payload;
+  qsync_min_fps_bucket_ = bucket;
+  qsync_min_fps_bucket_ts_ms_ = now_ms;
+  qsync_min_fps_candidate_bucket_ = bucket;
+  qsync_min_fps_candidate_ts_ms_ = now_ms;
+  last_successful_commit_ts_ms_ = now_ms;
+  qsync_min_fps_fail_count_ = 0;
+  if (qsync_min_fps_resend_pending_ > 0) {
+    qsync_min_fps_resend_pending_--;
+  }
+}
+
 DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
   SetDestScalarData(*hw_layers_info);
 
@@ -366,6 +737,7 @@ DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
   }
 
   SetIdlePCState();
+  SetQsyncMinFps(*hw_layers_info);
   SetSelfRefreshState();
   SetVMReqState();
 
@@ -382,9 +754,15 @@ DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
 
   drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_USECASE_IDX, token_.conn_id,
                             hw_layers_info->flags.only_video_updating);
-
+  const bool qsync_queued = qsync_min_fps_queued_this_frame_;
+  const uint64_t qsync_pending_epoch = qsync_min_fps_pending_epoch_;
   error = HWDeviceDRM::Commit(hw_layers_info);
   shared_ptr<Fence> cwb_fence = Fence::Create(INT(cwb_fence_fd), "cwb_fence");
+  // DefaultCommit bypasses the atomic request entirely, so a queued property
+  // was never submitted there.
+  const bool qsync_failed_queued = qsync_queued && default_mode_;
+  OnQsyncCommitResult(error == kErrorNone && !qsync_failed_queued, qsync_queued,
+                      qsync_pending_epoch);
   if (error != kErrorNone) {
     return error;
   }
@@ -687,6 +1065,7 @@ DisplayError HWPeripheralDRM::HandleSecureEvent(SecureEvent secure_event,
       if (tui_state_ == kTUIStateNone) {
         tui_state_ = kTUIStateStart;
       }
+      InvalidateAdfr("tui_start");
       ControlIdlePowerCollapse(false /* enable */, false /* synchronous */);
       if (hw_panel_info_.mode != kModeCommand && !hw_panel_info_.vhm_support) {
         SetQOSData(qos_data);
@@ -707,6 +1086,7 @@ DisplayError HWPeripheralDRM::HandleSecureEvent(SecureEvent secure_event,
       } else {
         tui_state_ = kTUIStateNone;
       }
+      InvalidateAdfr("tui_end");
       ResetPropertyCache();
       ControlIdlePowerCollapse(true /* enable */, false /* synchronous */);
       if ((hw_panel_info_.mode != kModeCommand && !hw_panel_info_.vhm_support) ||

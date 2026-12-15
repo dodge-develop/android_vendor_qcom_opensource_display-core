@@ -132,6 +132,23 @@ class HWPeripheralDRM : public HWDeviceDRM, public PanelFeaturePropertyIntf {
   void SetVMReqState();
   void ResetPropertyCache();
   void InitAIScaler();
+  void SetQsyncMinFps(const HWLayersInfo &hw_layers_info);
+  void OnDisplaySwitchMode() override { InvalidateAdfr("display_switch_mode"); }
+  void OnPanelPowerOn() override { InvalidateAdfr("panel_power_on"); }
+  void OnPanelPowerOff() override { InvalidateAdfr("panel_power_off"); }
+  void InvalidateAdfr(const char *reason);
+  void OnQsyncCommitResult(bool committed_ok, bool queued_this_commit, uint64_t pending_epoch);
+  struct QsyncDecision {
+    enum class Action { kSkip, kKeep, kSet };
+    Action action = Action::kSkip;
+    uint32_t bucket = 0;
+    uint32_t auto_on = 0;
+    const char *reason = "";
+    uint64_t epoch = 0;
+  };
+  QsyncDecision DecideQsyncMinFps(const HWLayersInfo &hw_layers_info, uint64_t now_ms,
+                                  uint64_t epoch);
+  bool ResolveQsyncTiming(uint32_t *nominal_fps, uint32_t *min_supported_fps) const;
   bool IsCACEnabled(const HWLayersInfo *hw_layers_info);
   DisplayError UpdateLoopBackConnector();
   DisplayError ConfigureLoopbackCAC(const bool cac_enabled);
@@ -163,6 +180,26 @@ class HWPeripheralDRM : public HWDeviceDRM, public PanelFeaturePropertyIntf {
   SelfRefreshState self_refresh_state_ = kSelfRefreshNone;
   bool ltm_hist_en_ = false;
   bool aba_hist_en_ = false;
+  bool qsync_min_fps_available_ = false;
+  // ADFR/SA bridge state. Epochs are bumped by InvalidateAdfr() and a request
+  // only counts as submitted when the matching atomic commit succeeded.
+  uint64_t qsync_min_fps_epoch_ = 0;
+  bool qsync_min_fps_armed_ = false;
+  uint32_t qsync_min_fps_payload_ = 0;
+  uint32_t qsync_min_fps_bucket_ = 0;
+  uint32_t qsync_min_fps_candidate_bucket_ = 0;
+  uint64_t qsync_min_fps_candidate_ts_ms_ = 0;
+  uint64_t qsync_min_fps_bucket_ts_ms_ = 0;
+  uint64_t last_successful_commit_ts_ms_ = 0;
+  // Pending request waiting for the atomic commit result of this frame.
+  bool qsync_min_fps_queued_this_frame_ = false;
+  uint64_t qsync_min_fps_pending_epoch_ = 0;
+  uint32_t qsync_min_fps_pending_payload_ = 0;
+  uint32_t qsync_min_fps_pending_bucket_ = 0;
+  int qsync_min_fps_resend_pending_ = 0;
+  bool qsync_min_fps_protected_ = false;
+  uint32_t qsync_min_fps_fail_count_ = 0;
+  uint64_t qsync_min_fps_last_fail_log_ts_ms_ = 0;
   std::map<PanelFeaturePropertyID, sde_drm::DRMPanelFeatureID> panel_feature_property_map_ {};
 };
 

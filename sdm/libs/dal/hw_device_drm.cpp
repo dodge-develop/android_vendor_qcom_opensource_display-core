@@ -1259,6 +1259,15 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
     DLOGI("Mode %d already set", index);
     return;
   }
+  DLOGI_IF(kTagDriverConfig,
+           "Display %d switch mode requested index %u (vrefresh %u, avr_step %u, cur index %u, "
+           "vrefresh_ %u)",
+           display_id_, index,
+           index < connector_info_.modes.size()
+               ? connector_info_.modes[index].mode.vrefresh : 0,
+           index < connector_info_.modes.size()
+               ? connector_info_.modes[index].avr_step_fps : 0,
+           current_mode_index_, vrefresh_);
   uint32_t mode_flag = 0;
   uint32_t curr_mode_flag = 0, switch_mode_flag = 0;
   sde_drm::DRMModeInfo to_set = connector_info_.modes[index];
@@ -1305,6 +1314,9 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
   }
 
   current_mode_index_ = index;
+  DLOGI_IF(kTagDriverConfig, "Display %d switch mode selected index %u (vrefresh %u, avr_step %u)",
+           display_id_, index, connector_info_.modes[index].mode.vrefresh,
+           connector_info_.modes[index].avr_step_fps);
 
   switch_mode_valid_ = false;
   for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
@@ -1339,6 +1351,7 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
     current_mode.mode.vdisplay == to_set.mode.vdisplay) {
     seamless_mode_switch_ = true;
   }
+  OnDisplaySwitchMode();
 }
 
 DisplayError HWDeviceDRM::SetDisplayAttributes(uint32_t index) {
@@ -1424,6 +1437,7 @@ DisplayError HWDeviceDRM::PowerOn(const HWQosData &qos_data, SyncPoints *sync_po
   pending_power_state_ = kPowerStateNone;
 
   last_power_mode_ = DRMPowerMode::ON;
+  OnPanelPowerOn();
 
   return kErrorNone;
 }
@@ -1516,6 +1530,7 @@ DisplayError HWDeviceDRM::PowerOff(bool teardown, SyncPoints *sync_points) {
   pending_power_state_ = kPowerStateNone;
 
   last_power_mode_ = DRMPowerMode::OFF;
+  OnPanelPowerOff();
 
   return kErrorNone;
 }
@@ -1564,6 +1579,7 @@ DisplayError HWDeviceDRM::Doze(const HWQosData &qos_data, SyncPoints *sync_point
 
   pending_power_state_ = kPowerStateNone;
   last_power_mode_ = DRMPowerMode::DOZE;
+  OnPanelPowerOff();
 
   return kErrorNone;
 }
@@ -1615,6 +1631,7 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
   pending_power_state_ = kPowerStateNone;
 
   last_power_mode_ = DRMPowerMode::DOZE_SUSPEND;
+  OnPanelPowerOff();
 
   return kErrorNone;
 }
@@ -2184,7 +2201,13 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
       drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_POWER_MODE, token_.conn_id, power_mode);
       active_state_toggled =
           ((last_power_mode_ == DRMPowerMode::OFF) && (power_mode != DRMPowerMode::OFF));
+      const DRMPowerMode prev_power_mode = last_power_mode_;
       last_power_mode_ = power_mode;
+      // The kernel resets the ADFR status on every panel enable, which covers
+      // doze suspend resume too, not just the off to on transition.
+      if (power_mode == DRMPowerMode::ON && prev_power_mode != DRMPowerMode::ON) {
+        OnPanelPowerOn();
+      }
     }
   }
 
@@ -2440,13 +2463,28 @@ DisplayError HWDeviceDRM::AtomicCommit(HWLayersInfo *hw_layers_info) {
   if (vrefresh_) {
     // Update current mode index if refresh rate is changed
     drmModeModeInfo current_mode = connector_info_.modes[current_mode_index_].mode;
-    for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
-      if ((current_mode.vdisplay == connector_info_.modes[mode_index].mode.vdisplay) &&
-          (current_mode.hdisplay == connector_info_.modes[mode_index].mode.hdisplay) &&
-          (vrefresh_ == connector_info_.modes[mode_index].mode.vrefresh)) {
-        SetDisplaySwitchMode(mode_index);
-        break;
+    const uint32_t current_avr = connector_info_.modes[current_mode_index_].avr_step_fps;
+    auto find_mode = [&](bool match_avr) -> int32_t {
+      for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
+        const sde_drm::DRMModeInfo &m = connector_info_.modes[mode_index];
+        if ((current_mode.vdisplay == m.mode.vdisplay) &&
+            (current_mode.hdisplay == m.mode.hdisplay) &&
+            (vrefresh_ == m.mode.vrefresh) &&
+            (!match_avr || ((m.avr_step_fps > 0) == (current_avr > 0)))) {
+          return static_cast<int32_t>(mode_index);
+        }
       }
+      return -1;
+    };
+    int32_t matched = find_mode(true /* match_avr */);
+    if (matched < 0) {
+      matched = find_mode(false /* match_avr */);
+    }
+    DLOGI_IF(kTagDriverConfig,
+             "Display %d vrefresh %u match index %d (cur index %u, cur avr %u)",
+             display_id_, vrefresh_, matched, current_mode_index_, current_avr);
+    if (matched >= 0) {
+      SetDisplaySwitchMode(static_cast<uint32_t>(matched));
     }
     vrefresh_ = 0;
   }
