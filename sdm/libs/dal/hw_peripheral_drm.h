@@ -153,6 +153,38 @@ class HWPeripheralDRM : public HWDeviceDRM, public PanelFeaturePropertyIntf {
   DisplayError UpdateLoopBackConnector();
   DisplayError ConfigureLoopbackCAC(const bool cac_enabled);
 
+  // Brightness snapshot, used as the panel SA floor source. The AA569
+  // screenBrightnessMap thresholds are derived from the verified displayconfig
+  // file; the runtime min/max used to normalize the level never come from a
+  // hard-coded table.
+  enum class BrightnessBand { kUnknown, kDim, kLow, kMid, kBright };
+  struct BrightnessSnapshot {
+    bool valid = false;          // level is known and inside the runtime range
+    int level = 0;               // last brightness level actually applied
+    float normalized = 0.0f;     // (level - min) / (max - min), 0..1
+    float nits = 0.0f;           // interpolated from the verified map
+    BrightnessBand band = BrightnessBand::kUnknown;
+    bool hbm_suspected = false;  // level above the normal-max (HBM/PWM) range
+    bool backlight_off = false;  // level == 0 (backlight off path)
+    uint64_t ts_ms = 0;          // when this snapshot was accepted
+  };
+  BrightnessSnapshot brightness_snapshot_ = {};
+  // Band currently honored for the SA floor (darkening applies immediately, a
+  // brighter band only after kBrightenHoldMs of stability and at least
+  // kBrightenStabilityNits past the boundary).
+  BrightnessBand brightness_floor_band_ = BrightnessBand::kUnknown;
+  BrightnessBand brightness_candidate_band_ = BrightnessBand::kUnknown;
+  uint64_t brightness_candidate_ts_ms_ = 0;
+  void UpdateBrightnessSnapshot(int level);
+  void OnBrightnessCommitResult(bool committed_ok, bool queued_this_commit);
+  BrightnessBand ResolveBrightnessFloorBand(uint64_t now_ms);
+  uint32_t BrightnessFloorFps(BrightnessBand band, uint32_t nominal_fps) const;
+  static int BrightnessBandRank(BrightnessBand band);
+  void ResetBrightnessAdfrState();
+  // DRM prop path: brightness level queued for the next atomic commit.
+  int pending_brightness_level_ = -1;
+  bool pending_brightness_queued_ = false;
+
   struct DestScalarCache {
     SDEScaler scalar_data = {};
     uint32_t flags = {};

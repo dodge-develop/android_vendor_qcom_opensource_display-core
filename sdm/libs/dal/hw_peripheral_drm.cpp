@@ -42,6 +42,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <vector>
 #include <string>
 #include <cstring>
+#include <cmath>
 #include <algorithm>
 #include <time.h>
 
@@ -420,6 +421,98 @@ constexpr int kResendBudget = 2;
 constexpr uint32_t kMaxFailRetry = 3;
 constexpr uint64_t kFailLogMinIntervalMs = 1000;
 
+// Verified AA569 screenBrightnessMap boundaries. The map lives in
+// device/oneplus/dodge/configs/display/displayconfig.xml (installed as
+// vendor/etc/displayconfig/display_id_4630946756802996883.xml). These are the
+// normalized backlight values where the nits curve crosses 20, 50 and 70 nit,
+// interpolated linearly between the two neighbouring points of the map
+// (0.185039..0.200787 -> 19.49..23.33 nit, 0.279527..0.295275 -> 48.31..54.50
+// nit, 0.326771..0.342519 -> 68.11..75.54 nit). Keep in sync with that file.
+constexpr float kBrightnessThresholdNits20 = 0.187115f;
+constexpr float kBrightnessThresholdNits50 = 0.283820f;
+constexpr float kBrightnessThresholdNits70 = 0.330759f;
+// Brightening de-bounce: the floor may only deepen once the brighter
+// brightness has held for this long and crossed the next boundary by this
+// many nits. Darkening takes effect immediately with no de-bounce.
+constexpr uint32_t kBrightenHoldMs = 300;
+constexpr float kBrightenStabilityNits = 2.0f;
+// Normal-brightness ceiling (HBM/PWM transition) in the same normalized space.
+// AA569 DTSI sets oplus,dsi-bl-normal-max-level = 3515 against
+// qcom,mdss-brightness-max-level = 4094; above it the panel switches HBM/PWM
+// mode, which is not a verified SA floor condition, so it is treated
+// conservatively.
+constexpr float kHbmBoundaryNormalized = 3515.0f / 4094.0f;
+
+// Verified AA569 screenBrightnessMap (65 points, normalized backlight -> nits),
+// copied verbatim from device/oneplus/dodge/configs/display/displayconfig.xml.
+// The DAL cannot read that XML at runtime (it is parsed by the framework, and
+// opening it per brightness update is forbidden), so the curve is embedded
+// here. Keep it in sync with the displayconfig file.
+struct BrightnessMapPoint {
+  float value;
+  float nits;
+};
+constexpr BrightnessMapPoint kScreenBrightnessMap[] = {
+    {0.000000000f, 1.976413f},   {0.011811024f, 2.270819f},   {0.027559055f, 2.754591f},
+    {0.043307087f, 3.341429f},   {0.059055118f, 4.053285f},   {0.074803150f, 4.916794f},
+    {0.090551181f, 5.964265f},   {0.106299213f, 7.234887f},   {0.122047244f, 8.776206f},
+    {0.137795276f, 10.645879f},  {0.153543307f, 12.931048f},  {0.169291339f, 16.029573f},
+    {0.185039370f, 19.494262f},  {0.200787402f, 23.331661f},  {0.216535433f, 27.547955f},
+    {0.232283465f, 32.148870f},  {0.248031496f, 37.139890f},  {0.263779528f, 42.526130f},
+    {0.279527559f, 48.312523f},  {0.295275591f, 54.503712f},  {0.311023622f, 61.104180f},
+    {0.326771654f, 68.118190f},  {0.342519685f, 75.549861f},  {0.358267717f, 83.403139f},
+    {0.374015748f, 91.681827f},  {0.389763780f, 100.389601f}, {0.405511811f, 109.530026f},
+    {0.421259843f, 119.106543f}, {0.437007874f, 129.122472f}, {0.452755906f, 139.581078f},
+    {0.468503937f, 150.485482f}, {0.480314961f, 158.958193f}, {0.496062992f, 170.650077f},
+    {0.511811024f, 182.795992f}, {0.527559055f, 195.398770f}, {0.543307087f, 208.461231f},
+    {0.559055118f, 221.986027f}, {0.574803150f, 235.975854f}, {0.590551181f, 250.433289f},
+    {0.606299213f, 265.360859f}, {0.622047244f, 280.761056f}, {0.637795276f, 296.636305f},
+    {0.653543307f, 312.988993f}, {0.669291339f, 329.821453f}, {0.685039370f, 347.135992f},
+    {0.700787402f, 364.934774f}, {0.716535433f, 383.220151f}, {0.732283465f, 401.994130f},
+    {0.748031496f, 421.258998f}, {0.763779528f, 441.016710f}, {0.779527559f, 461.269449f},
+    {0.795275591f, 482.019126f}, {0.811023622f, 503.267812f}, {0.826771654f, 525.017432f},
+    {0.842519685f, 547.269920f}, {0.858267717f, 570.027190f}, {0.874015748f, 593.291062f},
+    {0.889763780f, 617.063472f}, {0.905511811f, 641.346149f}, {0.921259843f, 666.141003f},
+    {0.937007874f, 691.449665f}, {0.952755906f, 717.273960f}, {0.964566929f, 736.981586f},
+    {0.984251969f, 770.476315f}, {1.000000000f, 797.857666f},
+};
+
+// Piecewise-linear interpolation of the embedded map. Returns false when the
+// normalized value is outside the map's domain (cannot happen for a valid
+// level, but is treated as "unknown brightness" if it does).
+bool InterpolateNits(float normalized, float *nits) {
+  constexpr size_t count = sizeof(kScreenBrightnessMap) / sizeof(kScreenBrightnessMap[0]);
+  if (!nits || !(normalized >= 0.0f) || !(normalized <= 1.0f)) {
+    return false;
+  }
+  for (size_t i = 0; i + 1 < count; i++) {
+    const BrightnessMapPoint &a = kScreenBrightnessMap[i];
+    const BrightnessMapPoint &b = kScreenBrightnessMap[i + 1];
+    if (normalized <= a.value) {
+      *nits = a.nits;
+      return true;
+    }
+    if (normalized <= b.value) {
+      const float span = b.value - a.value;
+      const float t = span > 0.0f ? (normalized - a.value) / span : 0.0f;
+      *nits = a.nits + t * (b.nits - a.nits);
+      return true;
+    }
+  }
+  *nits = kScreenBrightnessMap[count - 1].nits;
+  return true;
+}
+
+// True when any layer in the stack carries the client's game flag.
+bool HasGameLayer(const HWLayersInfo &hw_layers_info) {
+  for (const Layer &layer : hw_layers_info.hw_layers) {
+    if (layer.flags.is_game) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool GetBuckets(uint32_t nominal_fps, const uint32_t **buckets, size_t *count) {
   switch (nominal_fps) {
     case 120:
@@ -461,6 +554,207 @@ bool SnapToBucket(uint32_t nominal_fps, uint32_t requested, uint32_t *bucket) {
 }
 
 }  // namespace
+
+// Brightness floor classification for the AA569 standard timings.
+//
+// Oplus' brightness table (20/50/70 nit boundaries) re-expressed in the
+// normalized backlight space of the verified displayconfig map:
+//   <=20 nit  -> nominal rate (no lowering);
+//   (20,50]   -> 30 Hz floor;
+//   (50,70]   -> 10 Hz floor;
+//   >70       -> 1 Hz, allowed on the verified standard 120 timing only.
+// Unknown brightness (level 0 / backlight off, out of range, HBM/PWM, abnormal
+// min/max or missing map) stays conservative: no lowering permission, so the
+// content-cadence bucket stays in force and 1 Hz is never reached.
+//
+// Runtime min/max come from hw_panel_info_.panel_min_brightness and
+// panel_max_brightness. The latter is read from max_brightness by
+// GetHWPanelMaxBrightness; panel_min_brightness has no sysfs source on this
+// platform, its 1.0f default is the DTSI fixed hardware lower bound
+// (qcom,mdss-dsi-bl-min-level = <1>), not a dynamic read.
+//
+// Lowest fps the brightness band allows the panel floor to reach, for a given
+// nominal timing: <=20 nit keeps the timing's own highest floor (nominal for
+// the 120 column), 20..50 -> 30, 50..70 -> 10, >70 -> 1. kUnknown returns 0,
+// which the caller treats as "brightness gives no lowering permission".
+uint32_t HWPeripheralDRM::BrightnessFloorFps(BrightnessBand band,
+                                             uint32_t nominal_fps) const {
+  uint32_t allowed = 0;  // 0 = no lowering permission
+  switch (band) {
+    case BrightnessBand::kBright:
+      allowed = 1;
+      break;
+    case BrightnessBand::kMid:
+      allowed = 10;
+      break;
+    case BrightnessBand::kLow:
+      allowed = 30;
+      break;
+    case BrightnessBand::kDim:
+      allowed = nominal_fps;
+      break;
+    case BrightnessBand::kUnknown:
+    default:
+      allowed = 0;
+      break;
+  }
+  if (allowed > nominal_fps) {
+    allowed = nominal_fps;
+  }
+  return allowed;
+}
+
+void HWPeripheralDRM::UpdateBrightnessSnapshot(int level) {
+  BrightnessSnapshot snapshot;
+  snapshot.level = level;
+  snapshot.ts_ms = GetMonotonicTimeMs();
+
+  const float min = hw_panel_info_.panel_min_brightness;
+  const float max = hw_panel_info_.panel_max_brightness;
+  const bool range_ok = std::isfinite(min) && std::isfinite(max) && min > 0.0f &&
+                        max > min;
+
+  if (!range_ok) {
+    // Abnormal runtime range: brightness unknown, stay conservative.
+    brightness_snapshot_ = snapshot;
+    brightness_floor_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_ts_ms_ = 0;
+    return;
+  }
+  if (level == 0) {
+    // Backlight off path, separate from the valid minimum level.
+    snapshot.backlight_off = true;
+    brightness_snapshot_ = snapshot;
+    brightness_floor_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_ts_ms_ = 0;
+    return;
+  }
+  if (level < static_cast<int>(min) || level > static_cast<int>(max)) {
+    brightness_snapshot_ = snapshot;
+    brightness_floor_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_ts_ms_ = 0;
+    return;
+  }
+
+  const float normalized = (static_cast<float>(level) - min) / (max - min);
+  float nits = 0.0f;
+  if (!InterpolateNits(normalized, &nits)) {
+    brightness_snapshot_ = snapshot;
+    brightness_floor_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_ts_ms_ = 0;
+    return;
+  }
+
+  snapshot.valid = true;
+  snapshot.normalized = normalized;
+  snapshot.nits = nits;
+  // Above the panel's normal-max level the backlight switches HBM/PWM mode;
+  // that transition is not a verified SA floor condition, so it stays
+  // conservative.
+  snapshot.hbm_suspected = normalized > kHbmBoundaryNormalized;
+  // Classify by the verified curve's normalized boundaries (20/50/70 nit):
+  // the nits value comes from the same piecewise-linear map, the normalized
+  // comparator keeps the thresholds the single source of truth.
+  if (snapshot.hbm_suspected || normalized <= kBrightnessThresholdNits20) {
+    snapshot.band = BrightnessBand::kDim;
+  } else if (normalized <= kBrightnessThresholdNits50) {
+    snapshot.band = BrightnessBand::kLow;
+  } else if (normalized <= kBrightnessThresholdNits70) {
+    snapshot.band = BrightnessBand::kMid;
+  } else {
+    snapshot.band = BrightnessBand::kBright;
+  }
+  brightness_snapshot_ = snapshot;
+}
+
+// Band rank: higher means a higher (more conservative) floor.
+// kUnknown/kDim stay at the nominal rate (the most conservative).
+int HWPeripheralDRM::BrightnessBandRank(BrightnessBand band) {
+  switch (band) {
+    case BrightnessBand::kBright: return 0;
+    case BrightnessBand::kMid: return 1;
+    case BrightnessBand::kLow: return 2;
+    case BrightnessBand::kDim: return 3;
+    case BrightnessBand::kUnknown:
+    default:
+      return 4;
+  }
+}
+
+// Applies the darkening/brightening asymmetry: a darker (higher) band takes
+// effect on the same update, a brighter (lower) band is only honored once it
+// has persisted for kBrightenHoldMs and lies at least kBrightenStabilityNits
+// past the boundary.
+HWPeripheralDRM::BrightnessBand HWPeripheralDRM::ResolveBrightnessFloorBand(
+    uint64_t now_ms) {
+  const BrightnessBand current = brightness_snapshot_.band;
+  if (!brightness_snapshot_.valid || brightness_snapshot_.backlight_off ||
+      brightness_snapshot_.hbm_suspected) {
+    brightness_floor_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_ts_ms_ = 0;
+    return BrightnessBand::kUnknown;
+  }
+  if (BrightnessBandRank(current) >= BrightnessBandRank(brightness_floor_band_)) {
+    // Darkening (or no deeper than what is already applied): apply
+    // immediately. The initial unknown state is the most conservative rank so
+    // the first valid snapshot also takes this path.
+    brightness_floor_band_ = current;
+    brightness_candidate_band_ = BrightnessBand::kUnknown;
+    brightness_candidate_ts_ms_ = 0;
+    return brightness_floor_band_;
+  }
+  // Brightening: require stability (the band itself plus the margin past the
+  // boundary that separates it from the applied band).
+  if (brightness_candidate_band_ != current) {
+    brightness_candidate_band_ = current;
+    brightness_candidate_ts_ms_ = now_ms;
+    return brightness_floor_band_;
+  }
+  if (now_ms - brightness_candidate_ts_ms_ < kBrightenHoldMs) {
+    return brightness_floor_band_;
+  }
+  // Margin check: the new band's nits must exceed the boundary it crosses by
+  // at least kBrightenStabilityNits.
+  const float boundary_nits =
+      (current == BrightnessBand::kBright)
+          ? 70.0f
+          : (current == BrightnessBand::kMid
+                 ? 50.0f
+                 : (current == BrightnessBand::kLow ? 20.0f : 0.0f));
+  if (brightness_snapshot_.nits < boundary_nits + kBrightenStabilityNits) {
+    return brightness_floor_band_;
+  }
+  brightness_floor_band_ = current;
+  brightness_candidate_band_ = BrightnessBand::kUnknown;
+  brightness_candidate_ts_ms_ = 0;
+  return brightness_floor_band_;
+}
+
+void HWPeripheralDRM::OnBrightnessCommitResult(bool committed_ok, bool queued_this_commit) {
+  if (!queued_this_commit) {
+    return;
+  }
+  const int level = pending_brightness_level_;
+  pending_brightness_level_ = -1;
+  pending_brightness_queued_ = false;
+  if (!committed_ok) {
+    // The atomic commit that would have carried the new level failed: nothing
+    // was applied. Do not update the snapshot from a failed write.
+    return;
+  }
+  UpdateBrightnessSnapshot(level);
+}
+
+void HWPeripheralDRM::ResetBrightnessAdfrState() {
+  brightness_floor_band_ = BrightnessBand::kUnknown;
+  brightness_candidate_band_ = BrightnessBand::kUnknown;
+  brightness_candidate_ts_ms_ = 0;
+}
 
 bool HWPeripheralDRM::ResolveQsyncTiming(uint32_t *nominal_fps,
                                          uint32_t *min_supported_fps) const {
@@ -579,6 +873,43 @@ HWPeripheralDRM::QsyncDecision HWPeripheralDRM::DecideQsyncMinFps(
     decision.reason = "skip:snap_failed";
     return decision;
   }
+  // 1 Hz is only opened on the verified standard 120 timing; the 90/60
+  // timings keep their 10 Hz floor until they are validated separately.
+  if (nominal_fps != 120 && bucket == 1) {
+    bucket = kDeepFloorFps;
+  }
+  // Brightness-driven floor (verified standard 120 only for now).
+  //
+  // The brightness table gives the deepest floor the panel may self-refresh
+  // to. When content is still actively protecting its cadence (video-only
+  // updates, a game layer, or a predicted cadence above the idle floor) the
+  // floor is the more conservative of content-cadence bucket and brightness
+  // floor. When the screen is stable (nothing above the idle floor), the
+  // brightness floor alone is pre-set so the DDIC can self-refresh deeper
+  // once frame writes stop.
+  if (nominal_fps == 120) {
+    const BrightnessBand band = ResolveBrightnessFloorBand(now_ms);
+    const uint32_t brightness_floor_fps = BrightnessFloorFps(band, nominal_fps);
+    // brightness_floor_fps == 0 means brightness is unknown (or unknown level,
+    // abnormal range, HBM/PWM): no lowering permission, keep the content
+    // bucket and never open 1 Hz.
+    if (brightness_floor_fps > 0) {
+      const bool content_protection =
+          hw_layers_info.flags.only_video_updating || HasGameLayer(hw_layers_info) ||
+          requested_fps > kDeepFloorFps;
+      if (!content_protection) {
+        uint32_t bf_bucket = 0;
+        if (SnapToBucket(nominal_fps, brightness_floor_fps, &bf_bucket)) {
+          bucket = bf_bucket;
+        }
+      } else if (brightness_floor_fps > bucket) {
+        uint32_t high_bucket = 0;
+        if (SnapToBucket(nominal_fps, brightness_floor_fps, &high_bucket)) {
+          bucket = high_bucket;
+        }
+      }
+    }
+  }
   // Raising the floor is immediate; only lowering it is de-bounced.
   if (!qsync_min_fps_armed_ || bucket > qsync_min_fps_bucket_) {
     decision.action = QsyncDecision::Action::kSet;
@@ -629,6 +960,9 @@ void HWPeripheralDRM::InvalidateAdfr(const char *reason) {
   qsync_min_fps_resend_pending_ = kResendBudget;
   qsync_min_fps_protected_ = false;
   qsync_min_fps_fail_count_ = 0;
+  // Power/mode change: the brightness floor also has to be re-evaluated from
+  // the next stable commit.
+  ResetBrightnessAdfrState();
   DLOGI("ADFR invalidated display %d reason %s epoch %" PRIu64, display_id_,
         reason ? reason : "unknown", qsync_min_fps_epoch_);
 }
@@ -756,6 +1090,7 @@ DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
                             hw_layers_info->flags.only_video_updating);
   const bool qsync_queued = qsync_min_fps_queued_this_frame_;
   const uint64_t qsync_pending_epoch = qsync_min_fps_pending_epoch_;
+  const bool brightness_queued = pending_brightness_queued_;
   error = HWDeviceDRM::Commit(hw_layers_info);
   shared_ptr<Fence> cwb_fence = Fence::Create(INT(cwb_fence_fd), "cwb_fence");
   // DefaultCommit bypasses the atomic request entirely, so a queued property
@@ -763,6 +1098,9 @@ DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
   const bool qsync_failed_queued = qsync_queued && default_mode_;
   OnQsyncCommitResult(error == kErrorNone && !qsync_failed_queued, qsync_queued,
                       qsync_pending_epoch);
+  // The DRM brightness property is carried by the same atomic commit; only a
+  // successful commit makes the new level take effect.
+  OnBrightnessCommitResult(error == kErrorNone && !default_mode_, brightness_queued);
   if (error != kErrorNone) {
     return error;
   }
@@ -1387,6 +1725,12 @@ DisplayError HWPeripheralDRM::SetPanelBrightness(int level) {
   if (enable_brightness_drm_prop_) {
     // set brightness through drm property
     cached_brightness_level_ = level;
+    // The DRM property only caches the level here; the brightness takes
+    // effect in the atomic commit that carries it, so the brightness
+    // snapshot is updated from OnBrightnessCommitResult() on a successful
+    // commit, never from this cache write.
+    pending_brightness_level_ = level;
+    pending_brightness_queued_ = true;
     return kErrorNone;
   }
 
@@ -1422,6 +1766,8 @@ DisplayError HWPeripheralDRM::SetPanelBrightness(int level) {
 
   Sys::close_(fd);
 
+  // sysfs: pwrite success is the point the level actually takes effect.
+  UpdateBrightnessSnapshot(level);
   return kErrorNone;
 }
 
