@@ -35,6 +35,7 @@
 #define __SDM_DISPLAY_BUILTIN_H__
 
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -187,7 +188,7 @@ private:
  BufferAllocator *buffer_allocator_ = nullptr;
  CPUHint *cpu_hint_ = nullptr;
 
- bool pending_refresh_ = true;
+ std::atomic<bool> pending_refresh_{true};
  bool enable_optimize_refresh_ = false;
  bool enable_poms_during_doze_ = false;
 

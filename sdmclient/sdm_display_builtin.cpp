@@ -318,11 +318,11 @@ bool SDMDisplayBuiltIn::CanSkipCommit() {
   bool skip_commit = false;
   {
     std::unique_lock<std::mutex> lock(cwb_mutex_);
+    const bool pending_refresh = pending_refresh_.exchange(false);
     skip_commit = enable_optimize_refresh_ && !pending_commit_ &&
-                  !buffers_latched && !pending_refresh_ && !vsync_source &&
+                  !buffers_latched && !pending_refresh && !vsync_source &&
                   (cwb_buffer_map_.size() == 0) && !needs_validation;
   } // releasing the cwb state lock
-  pending_refresh_ = false;
 
   return skip_commit;
 }

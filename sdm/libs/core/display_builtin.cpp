@@ -249,7 +249,8 @@ DisplayError DisplayBuiltIn::Init() {
             HWEvent::POWER_EVENT,
             HWEvent::MMRM,
             HWEvent::VM_RELEASE_EVENT,
-            HWEvent::VM_RECLAIM_EVENT};
+            HWEvent::VM_RECLAIM_EVENT,
+            HWEvent::OPLUS_HBM_STATE};
   if (client_ctx_.hw_panel_info.mode == kModeCommand) {
     events.push_back(HWEvent::IDLE_POWER_COLLAPSE);
   }
@@ -435,6 +436,10 @@ DisplayError DisplayBuiltIn::Init() {
 
   left_frame_roi_.resize(core_count_);
   right_frame_roi_.resize(core_count_);
+  // A multi-core panel needs per-core completion before sharing this token.
+  if (core_count_ == 1) {
+    adfr_refresh_ = hw_intf_->GetAdfrRefreshState();
+  }
 
   return error;
 }
@@ -2045,6 +2050,11 @@ void DisplayBuiltIn::HwRecovery(const HWRecoveryEvent sdm_event_code) {
 
 void DisplayBuiltIn::Histogram(int histogram_fd, uint32_t blob_id) {
   event_handler_->HistogramEvent(histogram_fd, blob_id);
+}
+
+void DisplayBuiltIn::OplusHbmStateEvent(bool monitor_available) {
+  ofp_hbm_event_.store(monitor_available ? 1 : 0);
+  event_handler_->Refresh();
 }
 
 void DisplayBuiltIn::HandleBacklightEvent(float brightness_level) {

@@ -841,12 +841,11 @@ void SDMDisplay::BuildLayerStack() {
     }
 
 #ifdef UDFPS_ZPOS
-    if (sdm_layer->IsFodPressed()) {
-      layer->flags.fod_pressed = true;
+    // Per-layer flag, then OR into the stack flag: a later non-FOD layer must
+    // not clear a FOD layer that came before it.
+    layer->flags.fod_pressed = sdm_layer->IsFodPressed();
+    if (layer->flags.fod_pressed) {
       layer_stack_.flags.fod_pressed_present = true;
-    } else {
-      layer->flags.fod_pressed = false;
-      layer_stack_.flags.fod_pressed_present = false;
     }
 #endif
 
@@ -1583,6 +1582,7 @@ DisplayError SDMDisplay::VSync(const DisplayEventVSync &vsync) {
 }
 
 DisplayError SDMDisplay::Refresh() {
+  SetPendingRefresh();
   callbacks_->OnRefresh(id_);
   return kErrorNone;
 }

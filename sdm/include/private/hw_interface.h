@@ -32,6 +32,8 @@
 #ifndef __HW_INTERFACE_H__
 #define __HW_INTERFACE_H__
 
+#include <private/adfr_refresh_state.h>
+
 #include <core/buffer_allocator.h>
 #include <core/display_interface.h>
 #include <private/hw_info_types.h>
@@ -99,6 +101,12 @@ class HWEventHandler {
 
  protected:
   virtual ~HWEventHandler() { }
+
+ public:
+  // Optional kernel actual HBM/LHBM sysfs monitor. The event thread only
+  // signals a state change/monitor loss; normal display work reads the state.
+  // Appended after existing virtual slots for clients without this extension.
+  virtual void OplusHbmStateEvent(bool /*monitor_available*/) {}
 };
 
 class HWInterface {
@@ -182,6 +190,11 @@ class HWInterface {
 
  protected:
   virtual ~HWInterface() { }
+
+ public:
+  // Internal deadline control only; keep existing virtual slots unchanged.
+  virtual AdfrRefreshState *GetAdfrRefreshState() { return nullptr; }
+  virtual void OnOfpHbmEvent(bool monitor_available) {}
 };
 
 }  // namespace sdm
