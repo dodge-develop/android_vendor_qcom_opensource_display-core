@@ -319,11 +319,11 @@ bool SDMDisplayBuiltIn::CanSkipCommit() {
   bool skip_commit = false;
   {
     std::unique_lock<std::mutex> lock(cwb_mutex_);
+    const bool pending_refresh = pending_refresh_.exchange(false);
     skip_commit = enable_optimize_refresh_ && !pending_commit_ &&
-                  !buffers_latched && !pending_refresh_ && !vsync_source &&
+                  !buffers_latched && !pending_refresh && !vsync_source &&
                   (cwb_buffer_map_.size() == 0) && !needs_validation;
   } // releasing the cwb state lock
-  pending_refresh_ = false;
 
   return skip_commit;
 }
@@ -1835,12 +1835,6 @@ DisplayError SDMDisplayBuiltIn::SetSsrcMode(const std::string &mode) {
 }
 
 DisplayError SDMDisplayBuiltIn::SetupVRRConfig() {
-  // Enable Variable Refresh Rate state
-  DisplayError error = display_intf_->SetVRRState(true);
-  if (error != kErrorNone) {
-    return error;
-  }
-
   for (auto &[config_id, config] : variable_config_map_) {
     if (config.avr_step > 0) {
       // Publish AVR Step period as the Vsync Period for an AVR Step enabled mode.
@@ -1848,7 +1842,7 @@ DisplayError SDMDisplayBuiltIn::SetupVRRConfig() {
     }
   }
 
-  return error;
+  return kErrorNone;
 }
 
 int SDMDisplayBuiltIn::GetNotifyEptConfig() {

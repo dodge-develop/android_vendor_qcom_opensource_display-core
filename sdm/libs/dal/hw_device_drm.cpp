@@ -73,6 +73,7 @@
 #include <limits>
 
 #include "hw_device_drm.h"
+#include "../../../sde-drm/drm_property.h"
 
 #ifdef OPLUS_FINGERPRINT_MASK
 #define BIT(nr) (1UL << (nr))
@@ -1259,6 +1260,15 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
     DLOGI("Mode %d already set", index);
     return;
   }
+  DLOGI_IF(kTagDriverConfig,
+           "Display %d switch mode requested index %u (vrefresh %u, avr_step %u, cur index %u, "
+           "vrefresh_ %u)",
+           display_id_, index,
+           index < connector_info_.modes.size()
+               ? connector_info_.modes[index].mode.vrefresh : 0,
+           index < connector_info_.modes.size()
+               ? connector_info_.modes[index].avr_step_fps : 0,
+           current_mode_index_, vrefresh_);
   uint32_t mode_flag = 0;
   uint32_t curr_mode_flag = 0, switch_mode_flag = 0;
   sde_drm::DRMModeInfo to_set = connector_info_.modes[index];
@@ -1305,6 +1315,9 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
   }
 
   current_mode_index_ = index;
+  DLOGI_IF(kTagDriverConfig, "Display %d switch mode selected index %u (vrefresh %u, avr_step %u)",
+           display_id_, index, connector_info_.modes[index].mode.vrefresh,
+           connector_info_.modes[index].avr_step_fps);
 
   switch_mode_valid_ = false;
   for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
@@ -1339,6 +1352,7 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
     current_mode.mode.vdisplay == to_set.mode.vdisplay) {
     seamless_mode_switch_ = true;
   }
+  OnDisplaySwitchMode();
 }
 
 DisplayError HWDeviceDRM::SetDisplayAttributes(uint32_t index) {
@@ -1395,10 +1409,7 @@ DisplayError HWDeviceDRM::PowerOn(const HWQosData &qos_data, SyncPoints *sync_po
   drm_atomic_intf_->Perform(DRMOps::CRTC_GET_RELEASE_FENCE, token_.crtc_id, &release_fence_fd);
   drm_atomic_intf_->Perform(DRMOps::CONNECTOR_GET_RETIRE_FENCE, token_.conn_id, &retire_fence_fd);
   if (enable_brightness_drm_prop_ && cached_brightness_level_ != -1) {
-    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_BRIGHTNESS, token_.conn_id,
-                              cached_brightness_level_);
-    current_brightness_ = cached_brightness_level_;
-    cached_brightness_level_ = -1;
+    AddPendingBrightnessProperty(false);
   }
 
   // On the first boot up of the display, make the power call synchronous. This is only applicable
@@ -1415,8 +1426,10 @@ DisplayError HWDeviceDRM::PowerOn(const HWQosData &qos_data, SyncPoints *sync_po
   int ret = NullCommit(is_synchronous, true /* retain_planes */);
   if (ret) {
     DLOGE("Failed with error: %d", ret);
+    FinishBrightnessCommit(false);
     return kErrorHardware;
   }
+  FinishBrightnessCommit(true);
 
   sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_power_on");
   sync_points->release_fence = Fence::Create(INT(release_fence_fd), "release_power_on");
@@ -1424,6 +1437,7 @@ DisplayError HWDeviceDRM::PowerOn(const HWQosData &qos_data, SyncPoints *sync_po
   pending_power_state_ = kPowerStateNone;
 
   last_power_mode_ = DRMPowerMode::ON;
+  OnPanelPowerOn();
 
   return kErrorNone;
 }
@@ -1468,10 +1482,7 @@ DisplayError HWDeviceDRM::PowerOff(bool teardown, SyncPoints *sync_points) {
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_MODE, token_.crtc_id, &current_mode);
   }
   if (enable_brightness_drm_prop_ && cached_brightness_level_ != -1) {
-    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_BRIGHTNESS, token_.conn_id,
-                              cached_brightness_level_);
-    current_brightness_ = cached_brightness_level_;
-    cached_brightness_level_ = -1;
+    AddPendingBrightnessProperty(false);
   }
   drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_POWER_MODE, token_.conn_id, DRMPowerMode::OFF);
   drm_atomic_intf_->Perform(DRMOps::CRTC_SET_ACTIVE, token_.crtc_id, 0);
@@ -1494,8 +1505,10 @@ DisplayError HWDeviceDRM::PowerOff(bool teardown, SyncPoints *sync_points) {
         ret, hw_panel_info_.dynamic_fps, seamless_mode_switch_, vrefresh_, panel_mode_changed_,
         bit_clk_rate_, bpp_mode_changed_);
     bpp_mode_changed_ = 0;
+    FinishBrightnessCommit(false);
     return kErrorHardware;
   }
+  FinishBrightnessCommit(true);
 
   if (cwb_config_[core_id_].enabled) {
     FlushConcurrentWriteback();
@@ -1516,6 +1529,7 @@ DisplayError HWDeviceDRM::PowerOff(bool teardown, SyncPoints *sync_points) {
   pending_power_state_ = kPowerStateNone;
 
   last_power_mode_ = DRMPowerMode::OFF;
+  OnPanelPowerOff();
 
   return kErrorNone;
 }
@@ -1542,10 +1556,7 @@ DisplayError HWDeviceDRM::Doze(const HWQosData &qos_data, SyncPoints *sync_point
   drm_atomic_intf_->Perform(DRMOps::CRTC_GET_RELEASE_FENCE, token_.crtc_id, &release_fence_fd);
   drm_atomic_intf_->Perform(DRMOps::CONNECTOR_GET_RETIRE_FENCE, token_.conn_id, &retire_fence_fd);
   if (enable_brightness_drm_prop_ && cached_brightness_level_ != -1) {
-    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_BRIGHTNESS, token_.conn_id,
-                              cached_brightness_level_);
-    current_brightness_ = cached_brightness_level_;
-    cached_brightness_level_ = -1;
+    AddPendingBrightnessProperty(false);
   }
 
   bool is_synchronous = false;
@@ -1555,8 +1566,10 @@ DisplayError HWDeviceDRM::Doze(const HWQosData &qos_data, SyncPoints *sync_point
   int ret = NullCommit(is_synchronous, true /* retain_planes */);
   if (ret) {
     DLOGE("Failed with error: %d", ret);
+    FinishBrightnessCommit(false);
     return kErrorHardware;
   }
+  FinishBrightnessCommit(true);
 
   sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_doze");
   sync_points->release_fence = Fence::Create(release_fence_fd, "release_doze");
@@ -1564,6 +1577,7 @@ DisplayError HWDeviceDRM::Doze(const HWQosData &qos_data, SyncPoints *sync_point
 
   pending_power_state_ = kPowerStateNone;
   last_power_mode_ = DRMPowerMode::DOZE;
+  OnPanelPowerOff();
 
   return kErrorNone;
 }
@@ -1587,10 +1601,7 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_MODE, token_.crtc_id, &current_mode);
   }
   if (enable_brightness_drm_prop_ && cached_brightness_level_ != -1) {
-    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_BRIGHTNESS, token_.conn_id,
-                              cached_brightness_level_);
-    current_brightness_ = cached_brightness_level_;
-    cached_brightness_level_ = -1;
+    AddPendingBrightnessProperty(false);
   }
   drm_atomic_intf_->Perform(DRMOps::CRTC_SET_ACTIVE, token_.crtc_id, 1);
   drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_POWER_MODE, token_.conn_id,
@@ -1605,8 +1616,10 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
   int ret = NullCommit(is_synchronous, true /* retain_planes */);
   if (ret) {
     DLOGE("Failed with error: %d", ret);
+    FinishBrightnessCommit(false);
     return kErrorHardware;
   }
+  FinishBrightnessCommit(true);
 
   sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_doze_suspend");
   sync_points->release_fence = Fence::Create(release_fence_fd, "release_doze_suspend");
@@ -1615,6 +1628,7 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
   pending_power_state_ = kPowerStateNone;
 
   last_power_mode_ = DRMPowerMode::DOZE_SUSPEND;
+  OnPanelPowerOff();
 
   return kErrorNone;
 }
@@ -1638,6 +1652,55 @@ void HWDeviceDRM::SetQOSData(const HWQosData &qos_data) {
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_UBWC_CLK, token_.crtc_id,
                               qos_data.ubwc_clock_hz);
   }
+}
+
+// DRM brightness property path: adds the queued level to the current atomic
+// request. Used by both the Validate (TEST_ONLY) request and the real commit
+// request so the property is legality-checked before it is applied. A
+// TEST_ONLY call never consumes the request nor updates the applied level;
+// only a successful real commit does (FinishBrightnessCommit()).
+bool HWDeviceDRM::AddPendingBrightnessProperty(bool validate) {
+  brightness_requested_this_commit_ = false;
+  brightness_carried_level_ = -1;
+  if (!enable_brightness_drm_prop_ || cached_brightness_level_ == -1) {
+    return false;
+  }
+  const int level = cached_brightness_level_;
+  const int ret = drm_atomic_intf_->AddConnectorProperty(sde_drm::DRMProperty::BRIGHTNESS, level);
+  if (ret < 0) {
+    DLOGW("Display %d DRM brightness property add failed level %d ret %d",
+          display_id_, level, ret);
+    return false;
+  }
+  if (validate) {
+    return false;
+  }
+  // Remember the exact level added to this request: the commit result is
+  // reported against it, not against a later changed desired level.
+  brightness_requested_this_commit_ = true;
+  brightness_carried_level_ = level;
+  return true;
+}
+
+// Finishes the brightness accounting of one commit attempt. The applied level
+// advances only when the commit succeeded and the brightness property was
+// actually carried; the queued level is consumed only then. On failure the
+// queued level stays for the next commit. Every path that may carry the
+// brightness property (the normal atomic commit and the power NullCommit
+// paths) calls this, and the derived class is notified through
+// OnBrightnessCommitAttempt().
+void HWDeviceDRM::FinishBrightnessCommit(bool committed_ok) {
+  const bool carried = brightness_requested_this_commit_ && brightness_carried_level_ >= 0;
+  const int level = carried ? brightness_carried_level_ : -1;
+  brightness_requested_this_commit_ = false;
+  brightness_carried_level_ = -1;
+  if (committed_ok && carried) {
+    current_brightness_ = level;
+    if (cached_brightness_level_ == level) {
+      cached_brightness_level_ = -1;
+    }
+  }
+  OnBrightnessCommitAttempt(committed_ok, level);
 }
 
 DisplayError HWDeviceDRM::Standby(SyncPoints *sync_points) {
@@ -1785,11 +1848,15 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
     drm_atomic_intf_->Perform(sde_drm::DRMOps::PLANES_RESET_LUT, token_.crtc_id);
   }
 
+  // DRM brightness property. The property is included in both the Validate
+  // (TEST_ONLY) request and the real commit request, but only the real commit
+  // may consume the queued level and mark it applied (see
+  // FinishBrightnessCommit()).
   if (enable_brightness_drm_prop_ && cached_brightness_level_ != -1) {
-    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_BRIGHTNESS, token_.conn_id,
-                              cached_brightness_level_);
-    current_brightness_ = cached_brightness_level_;
-    cached_brightness_level_ = -1;
+    AddPendingBrightnessProperty(validate);
+  } else {
+    brightness_requested_this_commit_ = false;
+    brightness_carried_level_ = -1;
   }
 
   for (uint32_t i = 0; i < hw_layer_count; i++) {
@@ -2184,7 +2251,13 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
       drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_POWER_MODE, token_.conn_id, power_mode);
       active_state_toggled =
           ((last_power_mode_ == DRMPowerMode::OFF) && (power_mode != DRMPowerMode::OFF));
+      const DRMPowerMode prev_power_mode = last_power_mode_;
       last_power_mode_ = power_mode;
+      // The kernel resets the ADFR status on every panel enable, which covers
+      // doze suspend resume too, not just the off to on transition.
+      if (power_mode == DRMPowerMode::ON && prev_power_mode != DRMPowerMode::ON) {
+        OnPanelPowerOn();
+      }
     }
   }
 
@@ -2417,8 +2490,12 @@ DisplayError HWDeviceDRM::AtomicCommit(HWLayersInfo *hw_layers_info) {
     seamless_mode_switch_ = false;
     panel_compression_changed_ = 0;
     transfer_time_updated_ = 0;
+    // Nothing was committed: the queued brightness stays pending for the next
+    // atomic commit and the applied level is not updated.
+    FinishBrightnessCommit(false);
     return kErrorHardware;
   }
+  FinishBrightnessCommit(true);
 
   DLOGD_IF(kTagDriverConfig, "RELEASE fence: fd: %s", Fence::GetStr(release_fence).c_str());
   DLOGD_IF(kTagDriverConfig, "RETIRE fence: fd: %s", Fence::GetStr(retire_fence).c_str());
@@ -2440,13 +2517,28 @@ DisplayError HWDeviceDRM::AtomicCommit(HWLayersInfo *hw_layers_info) {
   if (vrefresh_) {
     // Update current mode index if refresh rate is changed
     drmModeModeInfo current_mode = connector_info_.modes[current_mode_index_].mode;
-    for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
-      if ((current_mode.vdisplay == connector_info_.modes[mode_index].mode.vdisplay) &&
-          (current_mode.hdisplay == connector_info_.modes[mode_index].mode.hdisplay) &&
-          (vrefresh_ == connector_info_.modes[mode_index].mode.vrefresh)) {
-        SetDisplaySwitchMode(mode_index);
-        break;
+    const uint32_t current_avr = connector_info_.modes[current_mode_index_].avr_step_fps;
+    auto find_mode = [&](bool match_avr) -> int32_t {
+      for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
+        const sde_drm::DRMModeInfo &m = connector_info_.modes[mode_index];
+        if ((current_mode.vdisplay == m.mode.vdisplay) &&
+            (current_mode.hdisplay == m.mode.hdisplay) &&
+            (vrefresh_ == m.mode.vrefresh) &&
+            (!match_avr || ((m.avr_step_fps > 0) == (current_avr > 0)))) {
+          return static_cast<int32_t>(mode_index);
+        }
       }
+      return -1;
+    };
+    int32_t matched = find_mode(true /* match_avr */);
+    if (matched < 0) {
+      matched = find_mode(false /* match_avr */);
+    }
+    DLOGI_IF(kTagDriverConfig,
+             "Display %d vrefresh %u match index %d (cur index %u, cur avr %u)",
+             display_id_, vrefresh_, matched, current_mode_index_, current_avr);
+    if (matched >= 0) {
+      SetDisplaySwitchMode(static_cast<uint32_t>(matched));
     }
     vrefresh_ = 0;
   }

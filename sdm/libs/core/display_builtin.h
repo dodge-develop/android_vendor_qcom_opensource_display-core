@@ -289,6 +289,7 @@ class DisplayBuiltIn : public DisplayBase,
   void Histogram(int histogram_fd, uint32_t blob_id) override;
   void HandleBacklightEvent(float brightness_level) override;
   void HandlePowerEvent() override;
+  void OplusHbmStateEvent(bool monitor_available) override;
   void HandleVmReleaseEvent() override;
   void HandleVmReclaimEvent() override;
   void GetDRMDisplayToken(uint32_t core_id, sde_drm::DRMDisplayToken *token) override;

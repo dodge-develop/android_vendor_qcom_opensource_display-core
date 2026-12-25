@@ -33,3 +33,36 @@ cc_library_shared {
     ],
 
 }
+
+cc_test {
+    name: "libsdmdal_adfr_bridge_test",
+    defaults: ["qtidisplay_defaults"],
+    vendor: true,
+    local_include_dirs: ["."],
+    srcs: ["tests/adfr_bridge_test.cpp"],
+    static_libs: [
+        "libgtest",
+        "libgmock",
+    ],
+    shared_libs: [
+        "libsdmdal",
+        "libsdmutils",
+        "libdisplaydebug",
+        "libdrm",
+        "libdrmutils",
+        "libsdedrm",
+    ],
+    cflags: [
+        "-fno-operator-names",
+        "-Wno-unused-parameter",
+        "-DLOG_TAG=\"SDM\"",
+        "-Wno-unused-function",
+    ],
+}
+
+// Pure deadline/token logic: execute on the build host without Android or DRM.
+cc_test_host {
+    name: "adfr_refresh_state_test",
+    srcs: ["tests/adfr_refresh_state_test.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+}

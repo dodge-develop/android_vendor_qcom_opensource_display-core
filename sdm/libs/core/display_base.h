@@ -54,6 +54,7 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <tuple>
 
 #include "comp_manager.h"
 #include "color_manager.h"
@@ -323,6 +324,7 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
     std::condition_variable_any worker_cv;
     bool worker_busy = false;
     bool worker_exit = false;
+    bool adfr_refresh_changed = false;
   };
 
   class ClientLock {
@@ -415,6 +417,10 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
 
   DisplayMutex disp_mutex_;
   std::thread commit_thread_;
+  AdfrRefreshState *adfr_refresh_ = nullptr;
+  std::atomic<int> ofp_hbm_event_{-1};
+  std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> adfr_content_buffers_;
+  std::vector<shared_ptr<Fence>> adfr_target_fences_;
   DisplayId display_id_info_ = {};
   int32_t display_id_ = -1;
   SDMDisplayType display_type_;

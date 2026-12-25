@@ -87,6 +87,10 @@ namespace sdm {
 
 using drm_utils::DRMMaster;
 
+namespace {
+constexpr const char *kOplusHbmStatePath = "/sys/kernel/oplus_display/hbm_state";
+}  // namespace
+
 void HWEventsDRM::HandleDRMOpen(int &fd) {
   if (core_id_ == 0) {
     fd = drmOpen("msm_drm", nullptr);
@@ -211,6 +215,25 @@ DisplayError HWEventsDRM::InitializePollFd() {
         poll_fds_[i].events = POLLIN | POLLPRI | POLLERR;
         vm_reclaim_event_index_ = i;
       } break;
+      case HWEvent::OPLUS_HBM_STATE: {
+        if (!is_primary_) {
+          break;
+        }
+        oplus_hbm_event_index_ = i;
+        poll_fds_[i].fd = Sys::open_(kOplusHbmStatePath, O_RDONLY | O_CLOEXEC);
+        // A sysfs attribute is always readable (POLLIN). Only its notify
+        // generation is an event; prime it once, then wait for POLLPRI.
+        if (poll_fds_[i].fd >= 0 &&
+            Sys::pread_(poll_fds_[i].fd, data, sizeof(data) - 1, 0) > 0) {
+          poll_fds_[i].events = POLLPRI | POLLERR;
+        } else {
+          DLOGW("HBM actual-state monitor unavailable: %s", strerror(errno));
+          if (poll_fds_[i].fd >= 0) {
+            Sys::close_(poll_fds_[i].fd);
+            poll_fds_[i].fd = -1;
+          }
+        }
+      } break;
       default:
         break;
     }
@@ -265,6 +288,9 @@ DisplayError HWEventsDRM::SetEventParser() {
         break;
       case HWEvent::VM_RECLAIM_EVENT:
         event_data.event_parser = &HWEventsDRM::HandleVmReclaimEvent;
+        break;
+      case HWEvent::OPLUS_HBM_STATE:
+        event_data.event_parser = &HWEventsDRM::HandleOplusHbmStateEvent;
         break;
       default:
         error = kErrorParameters;
@@ -472,6 +498,12 @@ void HWEventsDRM::CloseFds() {
         Sys::close_(poll_fds_[i].fd);
         poll_fds_[i].fd = -1;
       } break;
+      case HWEvent::OPLUS_HBM_STATE:
+        if (poll_fds_[i].fd >= 0) {
+          Sys::close_(poll_fds_[i].fd);
+        }
+        poll_fds_[i].fd = -1;
+        break;
       case HWEvent::MMRM:
       case HWEvent::IDLE_POWER_COLLAPSE:
       case HWEvent::PANEL_DEAD:
@@ -513,6 +545,12 @@ void *HWEventsDRM::DisplayEventHandler() {
   param.sched_priority = sched_get_priority_min(SCHED_FIFO);
   sched_setscheduler(0, SCHED_FIFO, &param);
 
+  // Publish initial monitor availability through the same event-thread
+  // callback as later changes. Core only schedules normal display work.
+  if (oplus_hbm_event_index_ != UINT32_MAX) {
+    event_handler_->OplusHbmStateEvent(poll_fds_[oplus_hbm_event_index_].fd >= 0);
+  }
+
   while (!exit_threads_) {
     int error = Sys::poll_(poll_fds_.data(), UINT32(poll_fds_.size()), -1);
     if (error <= 0) {
@@ -544,6 +582,11 @@ void *HWEventsDRM::DisplayEventHandler() {
           if ((poll_fd.revents & POLLIN) &&
               (Sys::read_(poll_fd.fd, data, kMaxStringLength) > 0)) {
             (this->*(event_data_list_[i]).event_parser)(data);
+          }
+          break;
+        case HWEvent::OPLUS_HBM_STATE:
+          if (poll_fd.revents & (POLLPRI | POLLERR | POLLHUP | POLLNVAL)) {
+            (this->*(event_data_list_[i]).event_parser)(nullptr);
           }
           break;
         case HWEvent::BACKLIGHT_EVENT:
@@ -1040,6 +1083,24 @@ void HWEventsDRM::HandleHistogram(char * /*data*/) {
 
 void HWEventsDRM::HandleBacklightEvent(char *data) {
   event_handler_->HandleBacklightEvent(atof(data));
+}
+
+void HWEventsDRM::HandleOplusHbmStateEvent(char * /*data*/) {
+  pollfd &poll_fd = poll_fds_[oplus_hbm_event_index_];
+  char value[kMaxStringLength] = {};
+  const bool available = !(poll_fd.revents & (POLLHUP | POLLNVAL)) &&
+      Sys::pread_(poll_fd.fd, value, sizeof(value) - 1, 0) > 0;
+  if (!available) {
+    // Stop polling a lost/unreadable source so POLLERR cannot spin. Normal
+    // display work will see monitor loss and retain conservative protection.
+    DLOGW("HBM actual-state monitor lost: %s", strerror(errno));
+    Sys::close_(poll_fd.fd);
+    poll_fd.fd = -1;
+    poll_fd.events = 0;
+  }
+  // This read only acknowledges the sysfs generation. Read/interpret the
+  // current actual state in the normal commit path, never mutate DAL here.
+  event_handler_->OplusHbmStateEvent(available);
 }
 
 void HWEventsDRM::HandleMMRM(char *data) {

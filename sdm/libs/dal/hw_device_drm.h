@@ -108,6 +108,9 @@ struct HWCwbConfig {
 class HWDeviceDRM : public HWInterface {
  public:
   HWDeviceDRM(BufferAllocator *buffer_allocator, HWInfoInterface *hw_info_intf);
+  // Unit-test access to the state read by the ADFR bridge decision
+  // (see tests/adfr_bridge_test.cpp).
+  friend class AdfrBridgeTest;
   virtual ~HWDeviceDRM() {}
   virtual DisplayError Init();
   virtual DisplayError Deinit();
@@ -330,7 +333,16 @@ class HWDeviceDRM : public HWInterface {
   };
 
  protected:
+  // Called once per commit attempt that could have carried the DRM brightness
+  // property. committed_ok: the commit succeeded. carried_level: the exact
+  // level added to that commit (-1 when the brightness was not carried).
+  // Derived classes use it to keep their own brightness snapshot in sync with
+  // the applied level (power NullCommit paths included).
+  virtual void OnBrightnessCommitAttempt(bool committed_ok, int carried_level) {}
   void SetDisplaySwitchMode(uint32_t index);
+  virtual void OnDisplaySwitchMode() {}
+  virtual void OnPanelPowerOn() {}
+  virtual void OnPanelPowerOff() {}
   DisplayError UpdateLoopBackConnector();
   bool IsSeamlessTransition() {
     return (hw_panel_info_.dynamic_fps && (vrefresh_ || seamless_mode_switch_)) ||
@@ -400,12 +412,37 @@ class HWDeviceDRM : public HWInterface {
   uint32_t ai_scaler_blocks_used_ = 0;  // AI scaler blocks in use by this HWDeviceDRM instance.
   static std::atomic<uint32_t> hw_ai_scaler_blocks_used_;
   bool enable_brightness_drm_prop_ = false;
+  // DRM brightness property path has three conceptual levels:
+  //   cached_brightness_level_  = requested level not yet committed
+  //                               (set by HWPeripheralDRM::SetPanelBrightness())
+  //   current_brightness_       = level applied by a successful atomic commit
+  //                               (reported by GetPanelBrightness())
+  // cached_brightness_level_ is -1 when no request is outstanding. Validate()
+  // (TEST_ONLY) neither consumes the request nor updates the applied level;
+  // only a successful real Commit() updates current_brightness_.
   int cached_brightness_level_ = -1;
   int current_brightness_ = -1;
+  // A queued brightness was part of the most recent real atomic commit
+  // request (never set by a Validate/TEST_ONLY request).
+  bool brightness_requested_this_commit_ = false;
+  // The exact brightness level added to the current commit request (-1 when
+  // none was added). Reported to OnBrightnessCommitAttempt() so the derived
+  // DAL state advances from the level that was actually committed, never from
+  // a later changed desired level.
+  int brightness_carried_level_ = -1;
   int32_t loopback_conn_id_ = -1;
 
  private:
   void GetCWBCapabilities();
+  // DRM brightness property path helpers.
+  // Adds the queued brightness level to the current atomic request (returns
+  // false when it could not be added; the request is kept for a retry).
+  bool AddPendingBrightnessProperty(bool validate);
+  // Finishes the brightness accounting of one commit attempt (called from
+  // every path that may carry the brightness property: the normal atomic
+  // commit and the power NullCommit paths). Updates the applied level on
+  // success and notifies the derived class via OnBrightnessCommitAttempt().
+  void FinishBrightnessCommit(bool committed_ok);
 
   std::string interface_str_ = "DSI";
   bool autorefresh_ = false;

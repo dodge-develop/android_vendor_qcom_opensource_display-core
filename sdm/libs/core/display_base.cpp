@@ -493,6 +493,10 @@ void DisplayBase::GenerateBorderLayers(const std::vector<LayerRect> &border_rect
 DisplayError DisplayBase::Deinit() {
   {  // Scope for lock
     ClientLock lock(disp_mutex_);
+    if (adfr_refresh_) {
+      adfr_refresh_->Cancel();
+      adfr_refresh_ = nullptr;
+    }
     if (cwb_configured_) {
       FlushConcurrentWriteback();
       cwb_configured_ = false;
@@ -1647,14 +1651,45 @@ void DisplayBase::CommitThread() {
     srEPT = 0;
 
     // If a Self-Refresh has been requested, attempt to perform a Self-Refresh
-    bool self_refresh_state = !commit_phase_ && (GetSelfRefreshRefCount() > 0);
+    bool self_refresh_state = !commit_phase_ && (GetSelfRefreshRefCount() > 0) &&
+                              !(adfr_refresh_ && adfr_refresh_->RefreshPending());
     auto timeout_at = self_refresh_state ? WaitUntilForSelfRefresh(&srEPT) : WaitUntil();
-    auto wait_duration = timeout_at.time_since_epoch().count() -
-                         std::chrono::system_clock::now().time_since_epoch().count();
+    auto wake_at = std::chrono::steady_clock::now() +
+                   (timeout_at - std::chrono::system_clock::now());
+    uint64_t adfr_deadline_ms = 0;
+    if (adfr_refresh_) {
+      if (state_ != kStateOn || commit_phase_ || pending_commit_ ||
+          comp_manager_->GetActiveDisplayCount() != 1) {
+        adfr_refresh_->Cancel();
+      } else {
+        adfr_deadline_ms = adfr_refresh_->DeadlineMs();
+        if (adfr_deadline_ms) {
+          wake_at = std::min(wake_at, std::chrono::steady_clock::time_point(
+              std::chrono::milliseconds(adfr_deadline_ms)));
+        }
+      }
+    }
+    auto wait_duration = std::chrono::duration_cast<std::chrono::microseconds>(
+        wake_at - std::chrono::steady_clock::now()).count();
 
     // Wait for client thread to signal. Handle spurious interrupts.
-    if (!(disp_mutex_.worker_cv.wait_until(disp_mutex_.worker_mutex, timeout_at,
-                                           [this] { return (disp_mutex_.worker_busy); }))) {
+    if (!(disp_mutex_.worker_cv.wait_until(disp_mutex_.worker_mutex, wake_at,
+                                           [this] { return disp_mutex_.worker_busy ||
+                                                           disp_mutex_.adfr_refresh_changed; }))) {
+      if (adfr_refresh_ && adfr_deadline_ms && state_ == kStateOn && !commit_phase_ &&
+          !pending_commit_) {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (adfr_refresh_->RequestRefresh(now_ms)) {
+          DLOGI("ADFR settle refresh display %d deadline %llu now %lld", display_id_,
+                static_cast<unsigned long long>(adfr_deadline_ms),
+                static_cast<long long>(now_ms));
+          // Force the normal validate/present path, then wait for its result.
+          validated_ = false;
+          event_handler_->Refresh();
+          continue;
+        }
+      }
       DLOGI("Received %s Timeout, panel: %s, timeout: %lld us",
             (self_refresh_state ? "Self-Refresh Threshold" : "Idle"),
             client_ctx_.hw_panel_info.mode == kModeVideo ? "video" : "cmd", wait_duration);
@@ -1685,6 +1720,12 @@ void DisplayBase::CommitThread() {
       DLOGI("Terminate commit thread.");
       break;
     }
+    if (disp_mutex_.adfr_refresh_changed) {
+      disp_mutex_.adfr_refresh_changed = false;
+      if (!disp_mutex_.worker_busy) {
+        continue;  // A synchronous present installed a new deadline.
+      }
+    }
 
     if (trigger_idle_timeout_) {
       IdleTimeout();
@@ -1704,6 +1745,46 @@ DisplayError DisplayBase::SetUpCommit(LayerStack *layer_stack) {
 
   if (!layer_stack) {
     return kErrorParameters;
+  }
+
+  if (adfr_refresh_) {
+    const int hbm_event = ofp_hbm_event_.exchange(-1);
+    if (hbm_event >= 0) {
+      hw_intf_->OnOfpHbmEvent(hbm_event != 0);
+    }
+    bool changed = layer_stack->flags.geometry_changed;
+    std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> buffers;
+    std::vector<shared_ptr<Fence>> target_fences;
+    const auto &stack = disp_layer_stack_->stack_info;
+    for (size_t i = 0; i < layer_stack->layers.size(); ++i) {
+      const auto *layer = layer_stack->layers[i];
+      const int index = static_cast<int>(i);
+      const bool target = index == stack.gpu_target_index || index == stack.stitch_target_index ||
+                          index == stack.demura_target_index || index == stack.noise_layer_index ||
+                          index == stack.cwb_target_index || index == stack.iwe_target_index;
+      if (target) {
+        bool scanned = false;
+        for (const auto &info : disp_layer_stack_->info) {
+          const auto &indices = info.second.index;
+          scanned |= std::find(indices.begin(), indices.end(), i) != indices.end();
+        }
+        if (!scanned) {
+          continue;
+        }
+        // Target updating flags can retain the previous GPU draw. App-layer
+        // damage is authoritative; an active target also checks buffer/fence.
+        target_fences.push_back(layer->input_buffer.acquire_fence);
+      } else {
+        changed |= layer->flags.updating || layer->flags.single_buffer ||
+                   layer->flags.front_buffer || layer->geometry_changes;
+      }
+      buffers.emplace_back(layer->layer_id, layer->input_buffer.handle_id,
+                           layer->input_buffer.buffer_id);
+    }
+    changed |= buffers != adfr_content_buffers_ || target_fences != adfr_target_fences_;
+    adfr_content_buffers_ = std::move(buffers);
+    adfr_target_fences_ = std::move(target_fences);
+    adfr_refresh_->OnContent(changed);
   }
 
   for (auto& info : disp_layer_stack_->info) {
@@ -1733,6 +1814,9 @@ DisplayError DisplayBase::SetUpCommit(LayerStack *layer_stack) {
   // Allow commit as pending doze/pending_power_on is handled as a part of draw cycle
   if (!active_ && (pending_power_state_ == kPowerStateNone)) {
     validated_ = false;
+    if (adfr_refresh_) {
+      adfr_refresh_->Cancel();
+    }
     return kErrorPermission;
   }
 
@@ -1740,6 +1824,9 @@ DisplayError DisplayBase::SetUpCommit(LayerStack *layer_stack) {
     DLOGW("Commit: Corresponding Prepare() is not called for display %d-%d", display_id_,
           display_type_);
     validated_ = false;
+    if (adfr_refresh_) {
+      adfr_refresh_->Cancel();
+    }
     return kErrorNotValidated;
   }
 
@@ -1760,6 +1847,9 @@ DisplayError DisplayBase::SetUpCommit(LayerStack *layer_stack) {
 
   error = comp_manager_->Commit(display_comp_ctx_, disp_layer_stack_);
   if (error != kErrorNone) {
+    if (adfr_refresh_) {
+      adfr_refresh_->Cancel();
+    }
     return error;
   }
 
@@ -1769,6 +1859,11 @@ DisplayError DisplayBase::SetUpCommit(LayerStack *layer_stack) {
     error = color_mgr_->Commit();
   if (error != kErrorNone) {  // won't affect this execution path.
     DLOGW("ColorManager::Commit(...) isn't working");
+  }
+  if (error == kErrorNone && adfr_refresh_) {
+    adfr_refresh_->OnFrameReady();
+  } else if (adfr_refresh_) {
+    adfr_refresh_->Cancel();
   }
 
   return error;
@@ -1783,6 +1878,10 @@ DisplayError DisplayBase::PerformCommit(std::map<uint32_t, HWLayersInfo> &hw_lay
 
   SetSelfRefreshRefCount(0);
   commit_phase_ = false;
+  if (adfr_refresh_) {
+    disp_mutex_.adfr_refresh_changed = true;
+    disp_mutex_.worker_cv.notify_one();
+  }
 
   return error;
 }
